@@ -1,4 +1,4 @@
-"""[組員 3 負責] Part B: California Housing 房價迴歸比較與殘差分析。
+"""[組員 2 / Part B 負責人] Part B: California Housing 房價迴歸比較與殘差分析。
 
 任務內容（對應 Spec Part B）：
 1. 切分 train / val / held-out test，僅使用 train 統計量做 StandardScaler 標準化。
@@ -39,7 +39,7 @@ from src.utils import (
     set_seed,
 )
 
-# TODO (組員 3): 調整超參數搜尋範圍，力拼 Spec Tier 3 (RMSE <= 0.52)
+# TODO (組員 B): 調整超參數搜尋範圍，力拼 Spec Tier 3 (RMSE <= 0.52)
 POLY_DEGREES = [1, 2, 3, 4]
 ALPHAS = np.logspace(-4, 3, 15)
 TREE_DEPTHS = [4, 6, 8, 10, 12, None]

@@ -1,4 +1,4 @@
-"""[組員 2 負責] Part A3: CIFAR-10 全模型總評估與錯誤分析。
+"""[組員 1 / Part A 負責人] Part A3: CIFAR-10 全模型總評估與錯誤分析。
 
 任務內容（對應 Spec Part A3）：
 1. 彙整 A1 (5 種傳統模型) 與 A2 (MLP + CNN) 共 7 個模型的 Accuracy、Macro-F1、

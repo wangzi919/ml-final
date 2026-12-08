@@ -1,4 +1,4 @@
-"""[組員 1 負責] Part A4: CIFAR-10 無監督分群與視覺化 (PCA + K-Means + t-SNE)。
+"""[組員 1 / Part A 負責人] Part A4: CIFAR-10 無監督分群與視覺化 (PCA + K-Means + t-SNE)。
 
 任務內容（對應 Spec Part A4）：
 1. 從訓練資料取 10,000 筆樣本，標準化後以 PCA 降至 50 維（記錄保留的變異比例）。
@@ -32,7 +32,7 @@ from src.utils import ensure_dirs, save_figure, save_json, set_seed
 NUM_SAMPLES = 10000
 PCA_DIM = 50
 K_RANGE = range(2, 16)
-# TODO (組員 1): 根據 Elbow 與 Silhouette 曲線選定最終 k 值（不一定要等於 10）
+# TODO (組員 A): 根據 Elbow 與 Silhouette 曲線選定最終 k 值（不一定要等於 10）
 CHOSEN_K = 10
 
 

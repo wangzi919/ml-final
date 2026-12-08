@@ -1,4 +1,4 @@
-"""[組員 1 負責] Part A1: CIFAR-10 傳統機器學習模型與集成學習實驗。
+"""[組員 1 / Part A 負責人] Part A1: CIFAR-10 傳統機器學習模型與集成學習實驗。
 
 任務內容（對應 Spec Part A1）：
 1. 載入 cifar_train.npz，以分層抽樣 (stratified) 切分 train / val / held-out test。
@@ -12,7 +12,7 @@
 4. 集成實驗（二選一，預設 Hard vs Soft Voting 比較，亦可改 Bagging OOB 比較）。
 5. 將表現最好的單一傳統模型（或其集成若題目要求單一模型：注意 Spec p.6 註明
    "one of Logistic Regression, KNN, SVM, RF, Boosting"）與前處理器存至 models/cifar_classical.joblib，
-   並將指標與 test 預測存至 outputs/part_a/ 供 Part A3 (組員 2) 彙整。
+   並將指標與 test 預測存至 outputs/part_a/ 供 Part A3 彙整。
 
 執行方式：
     python -m src.part_a_classical
@@ -49,10 +49,10 @@ from src.utils import (
     set_seed,
 )
 
-# TODO (組員 1): 調整調參用的訓練子集大小與 PCA 維度，平衡執行時間與準確率
+# TODO (組員 A): 調整調參用的訓練子集大小與 PCA 維度，平衡執行時間與準確率
 TUNE_SUBSET_SIZE = 8000  # GridSearchCV 子集大小（依 Spec 規則 3：可先在子集調參，再用完整訓練集訓練最終模型）
 USE_PCA = True
-PCA_COMPONENTS = 150     # TODO (組員 1): 可比較 100 / 150 / 200 或不使用 PCA 對各模型表現的影響
+PCA_COMPONENTS = 150     # TODO (組員 A): 可比較 100 / 150 / 200 或不使用 PCA 對各模型表現的影響
 CV_FOLDS = 3
 
 
@@ -85,7 +85,7 @@ def preprocess_features(
 
 def get_model_search_spaces() -> dict[str, tuple[Any, dict[str, list[Any]]]]:
     """Define the 5 required models and their GridSearch hyperparameter spaces."""
-    # TODO (組員 1): 擴充或微調各模型的搜尋範圍（務必將最終搜尋範圍與最佳參數寫入報告）
+    # TODO (組員 A): 擴充或微調各模型的搜尋範圍（務必將最終搜尋範圍與最佳參數寫入報告）
     return {
         "LogisticRegression": (
             LogisticRegression(max_iter=1000, random_state=SEED),
@@ -118,7 +118,7 @@ def run_ensemble_experiment(
     y_va: np.ndarray,
 ) -> dict[str, Any]:
     """Run Spec A1 step 4 ensemble experiment (Hard vs Soft Voting; optional Bagging)."""
-    # TODO (組員 1): 可視需要挑選表現最佳的前 3 個模型做 Hard / Soft Voting，或改做 Bagging OOB 實驗
+    # TODO (組員 A): 可視需要挑選表現最佳的前 3 個模型做 Hard / Soft Voting，或改做 Bagging OOB 實驗
     top3_names = ["LogisticRegression", "RBF_SVM", "RandomForest"]
     estimators = [(name, trained_models[name]) for name in top3_names]
 

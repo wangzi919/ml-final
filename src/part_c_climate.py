@@ -1,4 +1,4 @@
-"""[組員 4 負責] Part C: Jena Climate 氣溫時間序列預測與誤差分析。
+"""[組員 3 / Part C 負責人] Part C: Jena Climate 氣溫時間序列預測與誤差分析。
 
 任務內容（對應 Spec Part C）：
 1. 嚴格依時間順序切分 train / val / held-out test（不可隨機切分，避免相鄰視窗資料洩漏）。
@@ -34,7 +34,6 @@ from src.config import (
     SEED,
 )
 from src.data_loader import load_climate, split_climate_time_order
-from src.nn_architectures import ClimateRNNModel
 from src.utils import (
     Timer,
     count_parameters,
@@ -46,7 +45,8 @@ from src.utils import (
     set_seed,
 )
 
-# TODO (組員 4): 調整序列模型超參數與 Early Stopping 耐心值，力拼 Spec Tier 3 (RMSE <= 3.0)
+# TODO (組員 C): 調整序列模型超參數與 Early Stopping 耐心值，力拼 Spec Tier 3 (RMSE <= 3.0)
+# 若修改了 ClimateRNNModel 的網路結構（不只是 hidden_size/num_layers/dropout/rnn_type），請通知「組員 D」同步更新 predict.py。
 BATCH_SIZE = 64
 MAX_EPOCHS = 50
 PATIENCE = 7
@@ -54,6 +54,41 @@ LR = 1e-3
 HIDDEN_SIZE = 64
 NUM_LAYERS = 2
 DROPOUT = 0.2
+
+
+class ClimateRNNModel(nn.Module):
+    """Sequence model supporting Simple RNN, LSTM, and GRU for temperature forecasting."""
+
+    def __init__(
+        self,
+        rnn_type: str = "LSTM",
+        input_size: int = 14,
+        hidden_size: int = 64,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        rnn_type_upper = rnn_type.upper()
+        eff_dropout = dropout if num_layers > 1 else 0.0
+        if rnn_type_upper == "RNN":
+            self.rnn = nn.RNN(
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+            )
+        elif rnn_type_upper == "LSTM":
+            self.rnn = nn.LSTM(
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+            )
+        elif rnn_type_upper == "GRU":
+            self.rnn = nn.GRU(
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+            )
+        else:
+            raise ValueError(f"Unsupported rnn_type: {rnn_type}")
+        self.head = nn.Linear(hidden_size, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.rnn(x)
+        return self.head(out[:, -1, :]).squeeze(-1)
 
 
 def scale_sequences(
@@ -165,7 +200,7 @@ def main() -> None:
     val_scores: dict[str, float] = {}
 
     # 1. Baseline Linear Regression (使用小 alpha 的 Ridge 或 LinearRegression 避免共線性爆炸，預設 LinearRegression 規範)
-    # TODO (組員 4): Spec 要求 Linear Regression baseline；此處使用 LinearRegression（若遇共線性可記錄並比較 Ridge）
+    # TODO (組員 C): Spec 要求 Linear Regression baseline；此處使用 LinearRegression（若遇共線性可記錄並比較 Ridge）
     from sklearn.linear_model import LinearRegression
 
     lin = LinearRegression()

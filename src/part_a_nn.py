@@ -1,4 +1,4 @@
-"""[組員 2 負責] Part A2: CIFAR-10 深度學習模型 (MLP 消融比較 + CNN)。
+"""[組員 1 / Part A 負責人] Part A2: CIFAR-10 深度學習模型 (MLP 消融比較 + CNN)。
 
 任務內容（對應 Spec Part A2）：
 1. MLP (>= 2 隱藏層 + Softmax 輸出層)：
@@ -25,7 +25,6 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from src.config import CIFAR_CNN_MODEL_PATH, PART_A_OUT_DIR, SEED
 from src.data_loader import load_cifar, split_cifar
-from src.nn_architectures import CIFARCNN, CIFARMLP
 from src.utils import (
     Timer,
     classification_metrics,
@@ -37,7 +36,8 @@ from src.utils import (
     set_seed,
 )
 
-# TODO (組員 2): 調整超參數（Epochs, Batch Size, Learning Rate, CNN 通道數等）以達到 Spec Tier 3 (acc >= 0.83)
+# TODO (組員 A): 調整超參數（Epochs, Batch Size, Learning Rate, CNN 通道數等）以達到 Spec Tier 3 (acc >= 0.83)
+# 若修改了 CIFARCNN 的網路層結構（不只是 channels/fc_dim/dropout），請同步通知「組員 D」更新 predict.py。
 BATCH_SIZE = 128
 MLP_EPOCHS = 20
 MLP_LR_ADAM = 1e-3
@@ -47,6 +47,81 @@ CNN_EPOCHS = 30
 CNN_LR = 1e-3
 CNN_CHANNELS = (32, 64, 128)
 CNN_FC_DIM = 256
+
+
+class CIFARMLP(nn.Module):
+    """Fully-connected MLP for CIFAR-10 (>= 2 hidden layers, outputs raw logits)."""
+
+    def __init__(
+        self,
+        input_dim: int = 32 * 32 * 3,
+        hidden_dims: tuple[int, ...] = (512, 256),
+        num_classes: int = 10,
+        activation: str = "relu",
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        act_cls = nn.ReLU if activation.lower() == "relu" else nn.Sigmoid
+        layers: list[nn.Module] = [nn.Flatten()]
+        in_dim = input_dim
+        for h_dim in hidden_dims:
+            layers.append(nn.Linear(in_dim, h_dim))
+            layers.append(act_cls())
+            if dropout > 0:
+                layers.append(nn.Dropout(dropout))
+            in_dim = h_dim
+        layers.append(nn.Linear(in_dim, num_classes))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class CIFARCNN(nn.Module):
+    """Convolutional Neural Network for CIFAR-10 (>= 2 Conv layers, outputs raw logits)."""
+
+    def __init__(
+        self,
+        num_classes: int = 10,
+        channels: tuple[int, int, int] = (32, 64, 128),
+        fc_dim: int = 256,
+        dropout: float = 0.3,
+    ) -> None:
+        super().__init__()
+        c1, c2, c3 = channels
+        self.features = nn.Sequential(
+            nn.Conv2d(3, c1, kernel_size=3, padding=1),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+            nn.Dropout2d(0.1),
+            nn.Conv2d(c1, c2, kernel_size=3, padding=1),
+            nn.BatchNorm2d(c2),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
+            nn.BatchNorm2d(c2),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+            nn.Dropout2d(0.15),
+            nn.Conv2d(c2, c3, kernel_size=3, padding=1),
+            nn.BatchNorm2d(c3),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(c3 * 4 * 4, fc_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(fc_dim, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.features(x)
+        return self.classifier(x)
 
 
 def compute_channel_stats(X_train: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
