@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Datasets (keep large .npz out of Git; teammates place them locally in data/)
+data/*.npz
+data/*.csv
+
+# Temporary check outputs
+outputs/hidden_check/
+
+# Jupyter / IDE / OS
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
