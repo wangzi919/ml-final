@@ -1,0 +1,2 @@
+Model,Best Parameters,CV Accuracy,Validation Accuracy,Validation Macro-F1,Grid Search Time (s),Training Time (s),Inference Time (s)
+RBF-SVM,"{'model__C': 10, 'model__gamma': 0.001}",0.4418764514900753,0.5488505747126436,0.5488590312832546,621.0931312840003,379.4962345460008,98.64584240699969

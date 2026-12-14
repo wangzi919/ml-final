@@ -1,0 +1,2 @@
+Model,Best Parameters,CV Accuracy,Validation Accuracy,Validation Macro-F1,Grid Search Time (s),Training Time (s),Inference Time (s)
+Random Forest,"{'model__max_depth': 15, 'model__n_estimators': 200}",0.39237729379851527,0.46655172413793106,0.45787405871875075,258.52304444699985,195.77883299899986,0.8113154610000493
