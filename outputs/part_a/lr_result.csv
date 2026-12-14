@@ -1,0 +1,2 @@
+Model,Best Parameters,CV Accuracy,Validation Accuracy,Validation Macro-F1,Grid Search Time (s),Training Time (s),Inference Time (s)
+Logistic Regression,{'model__C': 0.001},0.37500132438433936,0.4003448275862069,0.39613817110851035,48.21290616599981,35.10458144699987,0.26591787100005604

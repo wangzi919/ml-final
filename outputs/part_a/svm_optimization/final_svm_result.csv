@@ -1,0 +1,2 @@
+Model,Validation Accuracy,Validation Macro-F1,PCA Components,C,Gamma,Training Time,Prediction Time
+RBF-SVM (Further Optimized),0.5516091954022988,0.5505106661219247,150,3.0,0.0003,222.85767078399658,94.58224773406982

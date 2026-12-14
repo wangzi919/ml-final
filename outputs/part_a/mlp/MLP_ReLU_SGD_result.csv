@@ -1,0 +1,2 @@
+Model,Activation,Optimizer,Learning Rate,Epochs,Best Epoch,Validation Accuracy,Validation Macro-F1,Training Time,Prediction Time
+MLP_ReLU_SGD,relu,sgd,0.001,30,30,0.3797701149425287,0.3691342873849024,34.98430713499988,0.11789644800001042

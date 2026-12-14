@@ -1,0 +1,2 @@
+Model,Best Parameters,CV Accuracy,Validation Accuracy,Validation Macro-F1,Grid Search Time (s),Training Time (s),Inference Time (s)
+KNN,"{'model__n_neighbors': 5, 'model__weights': 'distance'}",0.31149993160082295,0.38241379310344825,0.3783636981597561,80.95540054700086,14.215451351999945,3.992420336999203

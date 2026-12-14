@@ -1,0 +1,2 @@
+Model,Parameters,Optimizer,Learning Rate,Epochs,Best Epoch,Validation Accuracy,Validation Macro-F1,Training Time,Prediction Time
+CNN,2198602,AdamW,0.001,50,46,0.9063218390804598,0.9063255075739456,755.1361681939998,1.1437119610000082

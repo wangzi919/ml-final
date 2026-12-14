@@ -1,0 +1,2 @@
+Model,Best Parameters,CV Accuracy,Validation Accuracy,Validation Macro-F1,Grid Search Time (s),Training Time (s),Inference Time (s)
+Histogram Gradient Boosting,"{'model__learning_rate': 0.1, 'model__max_iter': 100, 'model__max_leaf_nodes': 31}",0.4232515759236022,0.5047126436781609,0.501613208154707,386.8977506629999,72.98800995599959,1.9537054810007248

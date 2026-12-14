@@ -1,0 +1,8 @@
+Model,Validation Accuracy,Validation Macro-F1
+RBF-SVM (Optimized),0.5516091954022988,0.5505002730441082
+Soft Voting,0.54954,0.5439
+RBF-SVM (Original),0.548851,0.548859
+RBF-SVM (Calibrated),0.545057,0.541714
+Hard Voting,0.52908,0.525122
+Gradient Boosting,0.507471,0.504658
+Random Forest,0.471839,0.463244

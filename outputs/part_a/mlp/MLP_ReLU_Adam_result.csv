@@ -1,0 +1,2 @@
+Model,Activation,Optimizer,Learning Rate,Epochs,Best Epoch,Validation Accuracy,Validation Macro-F1,Training Time,Prediction Time
+MLP_ReLU_Adam,relu,adam,0.001,30,10,0.5379310344827586,0.5353731805315347,46.513185184999884,0.11654500299982828

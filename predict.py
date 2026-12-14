@@ -18,51 +18,48 @@ import torch.nn as nn
 # 自包含的模型架構定義（與 src/nn_architectures.py 保持完全一致，確保獨立資料夾可執行）
 # ---------------------------------------------------------------------------
 class CIFARCNN(nn.Module):
-    """Convolutional Neural Network for CIFAR-10."""
 
-    def __init__(
-        self,
-        num_classes: int = 10,
-        channels: tuple[int, int, int] = (32, 64, 128),
-        fc_dim: int = 256,
-        dropout: float = 0.3,
-    ) -> None:
+    def __init__(self):
         super().__init__()
-        c1, c2, c3 = channels
+
+        def conv_block(in_channels, out_channels):
+            return nn.Sequential(
+                nn.Conv2d(
+                    in_channels, out_channels,
+                    kernel_size=3, padding=1
+                ),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(),
+
+                nn.Conv2d(
+                    out_channels, out_channels,
+                    kernel_size=3, padding=1
+                ),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(),
+
+                nn.MaxPool2d(kernel_size=2)
+            )
+
         self.features = nn.Sequential(
-            nn.Conv2d(3, c1, kernel_size=3, padding=1),
-            nn.BatchNorm2d(c1),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(c1, c1, kernel_size=3, padding=1),
-            nn.BatchNorm2d(c1),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(c1, c2, kernel_size=3, padding=1),
-            nn.BatchNorm2d(c2),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(c2, c2, kernel_size=3, padding=1),
-            nn.BatchNorm2d(c2),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
-            nn.Dropout2d(0.15),
-            nn.Conv2d(c2, c3, kernel_size=3, padding=1),
-            nn.BatchNorm2d(c3),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),
+            conv_block(3, 64),
+            conv_block(64, 128),
+            conv_block(128, 256)
         )
+
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(c3 * 4 * 4, fc_dim),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Linear(fc_dim, num_classes),
+
+            nn.Linear(256 * 4 * 4, 256),
+            nn.ReLU(),
+            nn.Dropout(0.5),
+
+            nn.Linear(256, 10)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x):
         x = self.features(x)
         return self.classifier(x)
-
 
 class ClimateRNNModel(nn.Module):
     """Sequence model supporting Simple RNN, LSTM, and GRU."""
@@ -108,46 +105,119 @@ def _write_csv(out_path: Path, ids: np.ndarray, preds: np.ndarray, is_int: bool)
     df.to_csv(out_path, index=False)
 
 
-def predict_cifar_classical(models_dir: Path, data_dir: Path, out_dir: Path) -> None:
-    bundle = joblib.load(models_dir / "cifar_classical.joblib")
-    npz = np.load(data_dir / "cifar_hidden_X.npz")
-    ids, X = npz["id"], npz["X"]
-
-    X_flat = X.reshape(len(X), -1).astype(np.float32) / 255.0
-    X_proc = bundle["scaler"].transform(X_flat)
-    if bundle.get("pca") is not None:
-        X_proc = bundle["pca"].transform(X_proc)
-
-    preds = bundle["model"].predict(X_proc)
-    _write_csv(out_dir / "pred_cifar_classical.csv", ids, preds, is_int=True)
-
-
-@torch.no_grad()
-def predict_cifar_cnn(
-    models_dir: Path, data_dir: Path, out_dir: Path, device: torch.device
+def predict_cifar_classical(
+    models_dir: Path,
+    data_dir: Path,
+    out_dir: Path
 ) -> None:
-    ckpt = torch.load(models_dir / "cifar_cnn.pt", map_location=device, weights_only=False)
-    model = CIFARCNN(**ckpt["model_kwargs"]).to(device)
-    model.load_state_dict(ckpt["state_dict"])
+
+    # Load trained SVM pipeline
+    model = joblib.load(
+        models_dir / "cifar_classical.joblib"
+    )
+
+    # Load hidden dataset
+    with np.load(data_dir / "cifar_hidden_X.npz") as npz:
+        ids = npz["id"]
+        X = npz["X"]
+
+    # Flatten and normalize pixels
+    X_flat = (
+        X.reshape(len(X), -1)
+        .astype(np.float32) / 255.0
+    )
+
+    # Predict using the saved pipeline
+    preds = model.predict(X_flat)
+
+    # Save prediction CSV
+    _write_csv(
+        out_dir / "pred_cifar_classical.csv",
+        ids,
+        preds,
+        is_int=True
+    )
+
+
+@torch.inference_mode()
+def predict_cifar_cnn(
+    models_dir: Path,
+    data_dir: Path,
+    out_dir: Path,
+    device: torch.device
+) -> None:
+
+    # Load checkpoint
+    checkpoint = torch.load(
+        models_dir / "cifar_cnn.pth",
+        map_location=device
+    )
+
+    # Restore model architecture and weights
+    model = CIFARCNN().to(device)
+
+    model.load_state_dict(
+        checkpoint["state_dict"]
+    )
+
     model.eval()
 
-    npz = np.load(data_dir / "cifar_hidden_X.npz")
-    ids, X = npz["id"], npz["X"]
+    # Load hidden dataset
+    with np.load(data_dir / "cifar_hidden_X.npz") as npz:
+        ids = npz["id"]
+        X = npz["X"]
 
-    mean = np.asarray(ckpt["mean"], dtype=np.float32)
-    std = np.asarray(ckpt["std"], dtype=np.float32)
-    x_norm = (X.astype(np.float32) / 255.0 - mean) / std
-    x_nchw = np.transpose(x_norm, (0, 3, 1, 2))
+    # Load training normalization statistics
+    mean = np.asarray(
+        checkpoint["mean"],
+        dtype=np.float32
+    )
 
+    std = np.asarray(
+        checkpoint["std"],
+        dtype=np.float32
+    )
+
+    # Pixel normalization
+    X = X.astype(np.float32) / 255.0
+
+    # Channel-wise standardization
+    X = (X - mean) / std
+
+    # NHWC -> NCHW
+    X = np.transpose(
+        X, (0, 3, 1, 2)
+    )
+
+    X = np.ascontiguousarray(X)
+
+    # Batch prediction
     preds_list = []
-    batch_size = 256
-    for i in range(0, len(x_nchw), batch_size):
-        xb = torch.from_numpy(x_nchw[i : i + batch_size]).to(device)
-        logits = model(xb)
-        preds_list.append(logits.argmax(dim=1).cpu().numpy())
+    batch_size = 128
 
-    preds = np.concatenate(preds_list, axis=0)
-    _write_csv(out_dir / "pred_cifar_cnn.csv", ids, preds, is_int=True)
+    for i in range(0, len(X), batch_size):
+
+        xb = torch.from_numpy(
+            X[i:i + batch_size]
+        ).to(device)
+
+        logits = model(xb)
+
+        preds = logits.argmax(dim=1)
+
+        preds_list.append(
+            preds.cpu().numpy()
+        )
+
+    preds = np.concatenate(preds_list)
+
+    # Save prediction CSV
+    _write_csv(
+        out_dir / "pred_cifar_cnn.csv",
+        ids,
+        preds,
+        is_int=True
+    )
 
 
 def predict_housing(models_dir: Path, data_dir: Path, out_dir: Path) -> None:
