@@ -1,12 +1,13 @@
-"""[組員 3 / Part C 負責人] Part C: Jena Climate 氣溫時間序列預測與誤差分析（優化版）。
+"""[組員 3 / Part C 負責人] Part C: Jena Climate 氣溫時間序列預測與誤差分析（單一最佳模型版）。
 
 優化重點：
 1. 殘差目標預測 (PREDICT_DELTA=True)：改為預測「24 小時後氣溫變化量 ΔT = y - T_last」，
    推論時再加回 T_last，避免 RNN/LSTM/GRU 在極端高溫（>30°C）或低溫飽和。
-2. 加入權重衰減 (weight_decay=1e-3) 與 ReduceLROnPlateau 學習率排程抑制過擬合。
-3. 嚴格遵守實驗規則：先用 train/val 選模與調參並在 held-out test 評估產出報告圖表；
-   最終存檔至 models/ 供助教隱藏集評分的模型，再以選出之最佳架構與 best_epoch
-   在完整 climate_train.npz 上重訓，以涵蓋最新時間區段之天氣型態。
+2. 物理特徵工程與異常值清洗 (extract_features)：清洗 -9999 感測器異常值，剔除共線冗餘欄位，
+   並加入風向向量、溫露差、6h 氣壓變化率、24h 同期溫差與日均溫偏離度。
+3. 嚴格遵守實驗規則：僅比較規格書指定之 4 個模型（LinearRegression, RNN, LSTM, GRU），
+   先用 train/val 選模與調參並在 held-out test 評估產出報告圖表；最終以選出之單一最佳架構與
+   best_epoch 在完整 climate_train.npz 上重訓並存檔供隱藏集評分。
 
 執行方式：
     python -u -m src.part_c_climate
@@ -58,7 +59,6 @@ PREDICT_DELTA = True
 TEMP_COL_IDX = 1
 FEATURE_MODE = "extract_v2"
 RETRAIN_FINAL_ON_FULL_DATA = True
-ALLOW_ENSEMBLE_IF_BEST = True  # 若 RNN+LSTM+GRU 平均在 Val RMSE 勝出，則存為最終模型
 
 
 def extract_features(X: np.ndarray) -> np.ndarray:
@@ -108,7 +108,7 @@ class ClimateRNNModel(nn.Module):
 
     def __init__(
         self,
-        rnn_type: str = "GRU",
+        rnn_type: str = "LSTM",
         input_size: int = 12,
         hidden_size: int = 40,
         num_layers: int = 2,
@@ -172,7 +172,7 @@ def train_rnn_with_early_stopping(
     val_loader: DataLoader,
     device: torch.device,
 ) -> tuple[dict[str, list[float]], dict[str, torch.Tensor], int, int, float]:
-    """Train sequence model with MSE loss, ReduceLROnPlateau, and Early Stopping."""
+    """Train sequence model with weighted MSE loss, ReduceLROnPlateau, and Early Stopping."""
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -275,7 +275,6 @@ def retrain_full_rnn(
 
     set_seed(SEED)
     model = ClimateRNNModel(**kwargs).to(device)
-    criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     loader = make_seq_loader(X_full_s, target, BATCH_SIZE, shuffle=True)
@@ -322,7 +321,6 @@ def main() -> None:
     y_va_target = (y_val - t_last_va) if PREDICT_DELTA else y_val
 
     comparison_rows: list[dict[str, Any]] = []
-    model_preds_val: dict[str, np.ndarray] = {}
     model_preds_test: dict[str, np.ndarray] = {}
     val_scores: dict[str, float] = {}
 
@@ -386,7 +384,6 @@ def main() -> None:
         best_epochs[rnn_type] = best_ep
         stop_epochs[rnn_type] = stop_ep
         rnn_checkpoints[rnn_type] = {"state_dict": best_state, "model_kwargs": kwargs}
-        model_preds_val[rnn_type] = va_pred
         model_preds_test[rnn_type] = te_pred
         val_scores[rnn_type] = va_m["rmse"]
 
@@ -399,25 +396,6 @@ def main() -> None:
             "Train Time (s)": train_sec,
             "Stop Epoch": stop_ep,
         })
-
-    # 3. 評估 RNN + LSTM + GRU 平均集成 (Ensemble)
-    ens_val_pred = np.mean([model_preds_val[k] for k in ["RNN", "LSTM", "GRU"]], axis=0)
-    ens_test_pred = np.mean([model_preds_test[k] for k in ["RNN", "LSTM", "GRU"]], axis=0)
-    ens_val_m = regression_metrics(y_val, ens_val_pred)
-    ens_test_m = regression_metrics(y_test, ens_test_pred)
-    ens_name = "Ensemble(RNN+LSTM+GRU)"
-    model_preds_test[ens_name] = ens_test_pred
-    if ALLOW_ENSEMBLE_IF_BEST:
-        val_scores[ens_name] = ens_val_m["rmse"]
-    comparison_rows.append({
-        "Model": ens_name,
-        "Val RMSE": ens_val_m["rmse"],
-        "Test RMSE": ens_test_m["rmse"],
-        "Test MAE": ens_test_m["mae"],
-        "Parameters": sum(r["Parameters"] for r in comparison_rows if r["Model"] in {"RNN", "LSTM", "GRU"}),
-        "Train Time (s)": sum(r["Train Time (s)"] for r in comparison_rows if r["Model"] in {"RNN", "LSTM", "GRU"}),
-        "Stop Epoch": "-",
-    })
 
     # 繪製三種 RNN 的訓練與驗證曲線
     fig_c, axes_c = plt.subplots(1, 3, figsize=(15, 4.2))
@@ -433,13 +411,13 @@ def main() -> None:
         axes_c[idx].grid(True, alpha=0.3)
     save_figure(fig_c, PART_C_OUT_DIR / "c_rnn_training_curves.png")
 
-    # 模型比較總表
+    # 模型比較總表（僅保留規格書指定之 4 個單一模型）
     df_comp = pd.DataFrame(comparison_rows).sort_values(by="Val RMSE", ascending=True)
     df_comp.to_csv(PART_C_OUT_DIR / "c_model_comparison.csv", index=False)
     print("\n[Part C] 氣溫預測模型比較表：", flush=True)
     print(df_comp.to_string(index=False), flush=True)
 
-    # 依驗證集 RMSE 選擇最佳模型，並於完整訓練集重訓以涵蓋最新時段
+    # 依驗證集 RMSE 選擇單一最佳模型，並於完整訓練集重訓以涵蓋最新時段
     best_name = min(val_scores, key=lambda k: val_scores[k])
     if best_name == "LinearRegression":
         final_scaler = scaler
@@ -463,43 +441,6 @@ def main() -> None:
             },
             CLIMATE_BUNDLE_PATH,
         )
-    elif best_name == "Ensemble(RNN+LSTM+GRU)":
-        final_scaler = scaler
-        ensemble_ckpts = []
-        if RETRAIN_FINAL_ON_FULL_DATA:
-            X_full_w = extract_features(X)
-            n_all, seq_len, n_feat = X_full_w.shape
-            final_scaler = StandardScaler()
-            final_scaler.fit(X_full_w.reshape(-1, n_feat))
-            for r_type in ["RNN", "LSTM", "GRU"]:
-                ep_cnt = max(12, best_epochs[r_type])
-                print(
-                    f"[Part C] 重訓集成成員 {r_type} (epochs={ep_cnt}) 於完整 climate_train.npz...",
-                    flush=True,
-                )
-                _, r_state = retrain_full_rnn(
-                    X, y, rnn_checkpoints[r_type]["model_kwargs"], ep_cnt, device
-                )
-                ensemble_ckpts.append({
-                    "state_dict": r_state,
-                    "model_kwargs": rnn_checkpoints[r_type]["model_kwargs"],
-                })
-        else:
-            for r_type in ["RNN", "LSTM", "GRU"]:
-                ensemble_ckpts.append(rnn_checkpoints[r_type])
-        joblib.dump(
-            {
-                "scaler": final_scaler,
-                "model_type": "pytorch_ensemble",
-                "model_name": best_name,
-                "model": None,
-                "predict_delta": PREDICT_DELTA,
-                "temp_col_idx": TEMP_COL_IDX,
-                "feature_mode": FEATURE_MODE,
-            },
-            CLIMATE_BUNDLE_PATH,
-        )
-        torch.save({"models": ensemble_ckpts}, CLIMATE_RNN_MODEL_PATH)
     else:
         final_scaler = scaler
         final_ckpt = rnn_checkpoints[best_name]
