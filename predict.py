@@ -62,19 +62,19 @@ class CIFARCNN(nn.Module):
         return self.classifier(x)
 
 class ClimateRNNModel(nn.Module):
-    """Sequence model matching src/part_c_climate.py (5 core features + diffs + RNN + Attention)."""
+    """Sequence model matching src/part_c_climate.py (7 core features + diffs + RNN + Attention)."""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
-        input_size: int = 14,
+        input_size: int = 15,
         hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
         _ = input_size
-        aug_input_size = 15
+        aug_input_size = 17
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
@@ -102,7 +102,9 @@ class ClimateRNNModel(nn.Module):
         rh = x[:, :, 4:5]
         vpdef = x[:, :, 7:8]
         wv = x[:, :, 11:12]
-        core = torch.cat([p, t, rh, vpdef, wv], dim=-1)
+        wx = x[:, :, 13:14]
+        wy = x[:, :, 14:15]
+        core = torch.cat([p, t, rh, vpdef, wv, wx, wy], dim=-1)
 
         dp_1h = torch.zeros_like(p)
         dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
@@ -285,10 +287,20 @@ def predict_climate(
     npz = np.load(data_dir / "climate_hidden_X.npz")
     ids, X = npz["id"], npz["X"]
 
-    n, seq_len, n_feat = X.shape
+    X_in = X
+    if bundle.get("wind_vector_transform", False):
+        wd_rad = np.deg2rad(X[:, :, 13:14])
+        wv = X[:, :, 11:12]
+        wx = wv * np.cos(wd_rad)
+        wy = wv * np.sin(wd_rad)
+        X_out = X.copy()
+        X_out[:, :, 13:14] = wx
+        X_in = np.concatenate([X_out, wy], axis=-1)
+
+    n, seq_len, n_feat = X_in.shape
     X_scaled = (
         bundle["scaler"]
-        .transform(X.reshape(-1, n_feat))
+        .transform(X_in.reshape(-1, n_feat))
         .reshape(n, seq_len, n_feat)
         .astype(np.float32)
     )

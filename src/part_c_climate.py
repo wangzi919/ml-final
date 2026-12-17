@@ -53,27 +53,41 @@ NUM_LAYERS = 2
 DROPOUT = 0.30
 LOSS_DELTA_WEIGHT = 0.08  # 加權 MSE 係數（重視劇烈變天樣本，但不過度影響平穩樣本）
 
-# 殘差預測設定（climate_train.npz 第 1 欄為 'T (degC)'）
+# 殘差預測與風向向量設定（climate_train.npz 第 1 欄為 'T (degC)'）
 PREDICT_DELTA = True
 TEMP_COL_IDX = 1
+WIND_VECTOR_TRANSFORM = True
 RETRAIN_FINAL_ON_FULL_DATA = True
 ALLOW_ENSEMBLE_IF_BEST = True  # 若 RNN+LSTM+GRU 平均在 Val RMSE 勝出，則存為最終模型
 
 
+def transform_wind_features(X: np.ndarray) -> np.ndarray:
+    """標準化前將風速 (11) 與風向角度 (13) 轉為物理風向量 (Wx, Wy)，消除 0°/360° 斷點。"""
+    if not WIND_VECTOR_TRANSFORM:
+        return X
+    wd_rad = np.deg2rad(X[:, :, 13:14])
+    wv = X[:, :, 11:12]
+    wx = wv * np.cos(wd_rad)
+    wy = wv * np.sin(wd_rad)
+    X_out = X.copy()
+    X_out[:, :, 13:14] = wx
+    return np.concatenate([X_out, wy], axis=-1)
+
+
 class ClimateRNNModel(nn.Module):
-    """精簡版序列模型：5 個核心物理量 + 10 維差分 (15 維) -> RNN/LSTM/GRU -> Attention + Last 單層線性輸出。"""
+    """精簡版序列模型：7 個核心物理量 (p, T, rh, VPdef, wv, Wx, Wy) + 10 維差分 (17 維) -> RNN/LSTM/GRU -> Attention。"""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
-        input_size: int = 14,
+        input_size: int = 15,
         hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        _ = input_size  # 保留介面相容性（外部仍傳入 14 維）
-        aug_input_size = 15
+        _ = input_size  # 保留介面相容性
+        aug_input_size = 17
 
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
@@ -98,14 +112,16 @@ class ClimateRNNModel(nn.Module):
         self.head = nn.Linear(hidden_size * 2, 1)
 
     def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
-        """僅抽取 5 個核心正交物理量 (p, T, rh, VPdef, wv) 及其 1h/6h/24h/48h 差分斜率。"""
-        # x shape: (B, T, 14) -> 0:p, 1:T, 4:rh, 7:VPdef, 11:wv
+        """抽取 7 個核心正交物理量 (p, T, rh, VPdef, wv, Wx, Wy) 及其 1h/6h/24h/48h 差分斜率。"""
+        # x shape: (B, T, 15) -> 0:p, 1:T, 4:rh, 7:VPdef, 11:wv, 13:Wx, 14:Wy
         p = x[:, :, 0:1]
         t = x[:, :, 1:2]
         rh = x[:, :, 4:5]
         vpdef = x[:, :, 7:8]
         wv = x[:, :, 11:12]
-        core = torch.cat([p, t, rh, vpdef, wv], dim=-1)  # 5 維
+        wx = x[:, :, 13:14]
+        wy = x[:, :, 14:15]
+        core = torch.cat([p, t, rh, vpdef, wv, wx, wy], dim=-1)  # 7 維
 
         # 1h 變化率 (2 維)
         dp_1h = torch.zeros_like(p)
@@ -268,10 +284,11 @@ def retrain_full_rnn(
     device: torch.device,
 ) -> tuple[StandardScaler, dict[str, torch.Tensor]]:
     """Retrain the chosen RNN architecture on full climate_train.npz for final submission."""
-    n_all, seq_len, n_feat = X_full.shape
+    X_full_w = transform_wind_features(X_full)
+    n_all, seq_len, n_feat = X_full_w.shape
     full_scaler = StandardScaler()
     X_full_s = (
-        full_scaler.fit_transform(X_full.reshape(-1, n_feat))
+        full_scaler.fit_transform(X_full_w.reshape(-1, n_feat))
         .reshape(n_all, seq_len, n_feat)
         .astype(np.float32)
     )
@@ -312,7 +329,10 @@ def main() -> None:
     X_train, y_train, X_val, y_val, X_test, y_test, split_info = split_climate_time_order(X, y)
     print(f"[Part C] 時間序切分資訊: {split_info}", flush=True)
 
-    X_tr, X_va, X_te, scaler = scale_sequences(X_train, X_val, X_test)
+    X_train_w = transform_wind_features(X_train)
+    X_val_w = transform_wind_features(X_val)
+    X_test_w = transform_wind_features(X_test)
+    X_tr, X_va, X_te, scaler = scale_sequences(X_train_w, X_val_w, X_test_w)
 
     # 目標轉換：若 PREDICT_DELTA=True，訓練目標為 ΔT = y - T_last
     t_last_tr = X_train[:, -1, TEMP_COL_IDX]
@@ -446,9 +466,10 @@ def main() -> None:
         final_scaler = scaler
         final_lin = lin
         if RETRAIN_FINAL_ON_FULL_DATA:
-            n_all, seq_len, n_feat = X.shape
+            X_full_w = transform_wind_features(X)
+            n_all, seq_len, n_feat = X_full_w.shape
             final_scaler = StandardScaler()
-            X_full_s = final_scaler.fit_transform(X.reshape(-1, n_feat)).reshape(n_all, -1)
+            X_full_s = final_scaler.fit_transform(X_full_w.reshape(-1, n_feat)).reshape(n_all, -1)
             y_full_t = (y - X[:, -1, TEMP_COL_IDX]) if PREDICT_DELTA else y
             final_lin = LinearRegression().fit(X_full_s, y_full_t)
         joblib.dump(
@@ -459,6 +480,7 @@ def main() -> None:
                 "model": final_lin,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
+                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
             },
             CLIMATE_BUNDLE_PATH,
         )
@@ -466,9 +488,10 @@ def main() -> None:
         final_scaler = scaler
         ensemble_ckpts = []
         if RETRAIN_FINAL_ON_FULL_DATA:
-            n_all, seq_len, n_feat = X.shape
+            X_full_w = transform_wind_features(X)
+            n_all, seq_len, n_feat = X_full_w.shape
             final_scaler = StandardScaler()
-            final_scaler.fit(X.reshape(-1, n_feat))
+            final_scaler.fit(X_full_w.reshape(-1, n_feat))
             for r_type in ["RNN", "LSTM", "GRU"]:
                 ep_cnt = max(12, best_epochs[r_type])
                 print(
@@ -493,6 +516,7 @@ def main() -> None:
                 "model": None,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
+                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
             },
             CLIMATE_BUNDLE_PATH,
         )
@@ -519,6 +543,7 @@ def main() -> None:
                 "model": None,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
+                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
             },
             CLIMATE_BUNDLE_PATH,
         )
