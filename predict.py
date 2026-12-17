@@ -62,49 +62,39 @@ class CIFARCNN(nn.Module):
         return self.classifier(x)
 
 class ClimateRNNModel(nn.Module):
-    """Sequence model matching src/part_c_climate.py (5 core features + diffs + Conv1D + RNN + Attention)."""
+    """Sequence model matching src/part_c_climate.py (5 core features + diffs + RNN + Attention)."""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
         input_size: int = 14,
-        hidden_size: int = 64,
+        hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
         _ = input_size
         aug_input_size = 15
-        self.conv = nn.Sequential(
-            nn.Conv1d(aug_input_size, hidden_size, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Dropout(dropout * 0.5),
-        )
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
             self.rnn = nn.RNN(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "LSTM":
             self.rnn = nn.LSTM(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "GRU":
             self.rnn = nn.GRU(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
         self.attn = nn.Linear(hidden_size, 1)
-        self.norm = nn.LayerNorm(hidden_size * 3)
+        self.norm = nn.LayerNorm(hidden_size * 2)
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Sequential(
-            nn.Linear(hidden_size * 3, hidden_size),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_size, 1),
-        )
+        self.head = nn.Linear(hidden_size * 2, 1)
 
     def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
         p = x[:, :, 0:1]
@@ -144,13 +134,11 @@ class ClimateRNNModel(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_aug = self._extract_physics_features(x)
-        x_conv = self.conv(x_aug.transpose(1, 2)).transpose(1, 2)
-        out, _ = self.rnn(x_conv)
+        out, _ = self.rnn(x_aug)
         attn_weights = torch.softmax(self.attn(out), dim=1)
         context = torch.sum(out * attn_weights, dim=1)
         last_hidden = out[:, -1, :]
-        prev24_hidden = out[:, -25, :] if out.size(1) >= 25 else out[:, 0, :]
-        combined = torch.cat([last_hidden, prev24_hidden, context], dim=-1)
+        combined = torch.cat([last_hidden, context], dim=-1)
         feat = self.drop(self.norm(combined))
         return self.head(feat).squeeze(-1)
 
@@ -307,6 +295,22 @@ def predict_climate(
 
     if bundle["model_type"] == "sklearn":
         preds = bundle["model"].predict(X_scaled.reshape(n, -1))
+    elif bundle["model_type"] == "pytorch_ensemble":
+        ckpt_bundle = torch.load(
+            models_dir / "climate_rnn.pt", map_location=device, weights_only=False
+        )
+        all_model_preds = []
+        for sub_ckpt in ckpt_bundle["models"]:
+            model = ClimateRNNModel(**sub_ckpt["model_kwargs"]).to(device)
+            model.load_state_dict(sub_ckpt["state_dict"])
+            model.eval()
+            preds_list = []
+            batch_size = 256
+            for i in range(0, n, batch_size):
+                xb = torch.from_numpy(X_scaled[i : i + batch_size]).to(device)
+                preds_list.append(model(xb).cpu().numpy())
+            all_model_preds.append(np.concatenate(preds_list, axis=0))
+        preds = np.mean(all_model_preds, axis=0)
     else:
         ckpt = torch.load(
             models_dir / "climate_rnn.pt", map_location=device, weights_only=False

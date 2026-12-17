@@ -42,13 +42,13 @@ from src.utils import (
     set_seed,
 )
 
-# 超參數設定
+# 超參數設定（精簡容量，讓收斂穩定落在 15~25 epochs，避免過早早停）
 BATCH_SIZE = 64
 MAX_EPOCHS = 50
-PATIENCE = 8
-LR = 1e-3
+PATIENCE = 10
+LR = 5e-4
 WEIGHT_DECAY = 1e-3
-HIDDEN_SIZE = 64
+HIDDEN_SIZE = 40
 NUM_LAYERS = 2
 DROPOUT = 0.30
 LOSS_DELTA_WEIGHT = 0.08  # 加權 MSE 係數（重視劇烈變天樣本，但不過度影響平穩樣本）
@@ -57,56 +57,45 @@ LOSS_DELTA_WEIGHT = 0.08  # 加權 MSE 係數（重視劇烈變天樣本，但�
 PREDICT_DELTA = True
 TEMP_COL_IDX = 1
 RETRAIN_FINAL_ON_FULL_DATA = True
+ALLOW_ENSEMBLE_IF_BEST = True  # 若 RNN+LSTM+GRU 平均在 Val RMSE 勝出，則存為最終模型
 
 
 class ClimateRNNModel(nn.Module):
-    """精簡正交物理特徵 (p, T, rh, VPdef, wv + 1h/6h/24h/48h 差分) + Conv1D + RNN + Attention。"""
+    """精簡版序列模型：5 個核心物理量 + 10 維差分 (15 維) -> RNN/LSTM/GRU -> Attention + Last 單層線性輸出。"""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
         input_size: int = 14,
-        hidden_size: int = 64,
+        hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        # 5 個核心物理量 + 10 個跨尺度差分斜率 = 15 維（完全移除共線冗餘欄與標準化後 wd 三角雜訊）
         _ = input_size  # 保留介面相容性（外部仍傳入 14 維）
         aug_input_size = 15
-
-        self.conv = nn.Sequential(
-            nn.Conv1d(aug_input_size, hidden_size, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Dropout(dropout * 0.5),
-        )
 
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
             self.rnn = nn.RNN(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "LSTM":
             self.rnn = nn.LSTM(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "GRU":
             self.rnn = nn.GRU(
-                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
 
         self.attn = nn.Linear(hidden_size, 1)
-        self.norm = nn.LayerNorm(hidden_size * 3)
+        self.norm = nn.LayerNorm(hidden_size * 2)
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Sequential(
-            nn.Linear(hidden_size * 3, hidden_size),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_size, 1),
-        )
+        self.head = nn.Linear(hidden_size * 2, 1)
 
     def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
         """僅抽取 5 個核心正交物理量 (p, T, rh, VPdef, wv) 及其 1h/6h/24h/48h 差分斜率。"""
@@ -151,15 +140,13 @@ class ClimateRNNModel(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_aug = self._extract_physics_features(x)                  # (B, T, 15)
-        x_conv = self.conv(x_aug.transpose(1, 2)).transpose(1, 2)  # (B, T, H)
-        out, _ = self.rnn(x_conv)                                  # (B, T, H)
+        out, _ = self.rnn(x_aug)                                   # (B, T, H)
 
         attn_weights = torch.softmax(self.attn(out), dim=1)        # (B, T, 1)
         context = torch.sum(out * attn_weights, dim=1)             # (B, H)
 
         last_hidden = out[:, -1, :]
-        prev24_hidden = out[:, -25, :] if out.size(1) >= 25 else out[:, 0, :]
-        combined = torch.cat([last_hidden, prev24_hidden, context], dim=-1)
+        combined = torch.cat([last_hidden, context], dim=-1)
 
         feat = self.drop(self.norm(combined))
         return self.head(feat).squeeze(-1)
@@ -336,6 +323,7 @@ def main() -> None:
     y_va_target = (y_val - t_last_va) if PREDICT_DELTA else y_val
 
     comparison_rows: list[dict[str, Any]] = []
+    model_preds_val: dict[str, np.ndarray] = {}
     model_preds_test: dict[str, np.ndarray] = {}
     val_scores: dict[str, float] = {}
 
@@ -399,6 +387,7 @@ def main() -> None:
         best_epochs[rnn_type] = best_ep
         stop_epochs[rnn_type] = stop_ep
         rnn_checkpoints[rnn_type] = {"state_dict": best_state, "model_kwargs": kwargs}
+        model_preds_val[rnn_type] = va_pred
         model_preds_test[rnn_type] = te_pred
         val_scores[rnn_type] = va_m["rmse"]
 
@@ -411,6 +400,25 @@ def main() -> None:
             "Train Time (s)": train_sec,
             "Stop Epoch": stop_ep,
         })
+
+    # 3. 評估 RNN + LSTM + GRU 平均集成 (Ensemble)
+    ens_val_pred = np.mean([model_preds_val[k] for k in ["RNN", "LSTM", "GRU"]], axis=0)
+    ens_test_pred = np.mean([model_preds_test[k] for k in ["RNN", "LSTM", "GRU"]], axis=0)
+    ens_val_m = regression_metrics(y_val, ens_val_pred)
+    ens_test_m = regression_metrics(y_test, ens_test_pred)
+    ens_name = "Ensemble(RNN+LSTM+GRU)"
+    model_preds_test[ens_name] = ens_test_pred
+    if ALLOW_ENSEMBLE_IF_BEST:
+        val_scores[ens_name] = ens_val_m["rmse"]
+    comparison_rows.append({
+        "Model": ens_name,
+        "Val RMSE": ens_val_m["rmse"],
+        "Test RMSE": ens_test_m["rmse"],
+        "Test MAE": ens_test_m["mae"],
+        "Parameters": sum(r["Parameters"] for r in comparison_rows if r["Model"] in {"RNN", "LSTM", "GRU"}),
+        "Train Time (s)": sum(r["Train Time (s)"] for r in comparison_rows if r["Model"] in {"RNN", "LSTM", "GRU"}),
+        "Stop Epoch": "-",
+    })
 
     # 繪製三種 RNN 的訓練與驗證曲線
     fig_c, axes_c = plt.subplots(1, 3, figsize=(15, 4.2))
@@ -454,17 +462,53 @@ def main() -> None:
             },
             CLIMATE_BUNDLE_PATH,
         )
+    elif best_name == "Ensemble(RNN+LSTM+GRU)":
+        final_scaler = scaler
+        ensemble_ckpts = []
+        if RETRAIN_FINAL_ON_FULL_DATA:
+            n_all, seq_len, n_feat = X.shape
+            final_scaler = StandardScaler()
+            final_scaler.fit(X.reshape(-1, n_feat))
+            for r_type in ["RNN", "LSTM", "GRU"]:
+                ep_cnt = max(12, best_epochs[r_type])
+                print(
+                    f"[Part C] 重訓集成成員 {r_type} (epochs={ep_cnt}) 於完整 climate_train.npz...",
+                    flush=True,
+                )
+                _, r_state = retrain_full_rnn(
+                    X, y, rnn_checkpoints[r_type]["model_kwargs"], ep_cnt, device
+                )
+                ensemble_ckpts.append({
+                    "state_dict": r_state,
+                    "model_kwargs": rnn_checkpoints[r_type]["model_kwargs"],
+                })
+        else:
+            for r_type in ["RNN", "LSTM", "GRU"]:
+                ensemble_ckpts.append(rnn_checkpoints[r_type])
+        joblib.dump(
+            {
+                "scaler": final_scaler,
+                "model_type": "pytorch_ensemble",
+                "model_name": best_name,
+                "model": None,
+                "predict_delta": PREDICT_DELTA,
+                "temp_col_idx": TEMP_COL_IDX,
+            },
+            CLIMATE_BUNDLE_PATH,
+        )
+        torch.save({"models": ensemble_ckpts}, CLIMATE_RNN_MODEL_PATH)
     else:
         final_scaler = scaler
         final_ckpt = rnn_checkpoints[best_name]
         if RETRAIN_FINAL_ON_FULL_DATA:
+            ep_cnt = max(12, best_epochs[best_name])
             print(
-                f"[Part C] 以最佳架構 {best_name} (epochs={best_epochs[best_name]}) "
+                f"[Part C] 以最佳架構 {best_name} (epochs={ep_cnt}) "
                 "在完整 climate_train.npz 重訓最終模型...",
                 flush=True,
             )
             final_scaler, final_state = retrain_full_rnn(
-                X, y, final_ckpt["model_kwargs"], best_epochs[best_name], device
+                X, y, final_ckpt["model_kwargs"], ep_cnt, device
             )
             final_ckpt = {"state_dict": final_state, "model_kwargs": final_ckpt["model_kwargs"]}
         joblib.dump(
