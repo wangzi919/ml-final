@@ -89,11 +89,14 @@ class ClimateRNNModel(nn.Module):
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
+        self.norm = nn.LayerNorm(hidden_size)
+        self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out, _ = self.rnn(x)
-        return self.head(out[:, -1, :]).squeeze(-1)
+        last_hidden = self.drop(self.norm(out[:, -1, :]))
+        return self.head(last_hidden).squeeze(-1)
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +265,10 @@ def predict_climate(
             xb = torch.from_numpy(X_scaled[i : i + batch_size]).to(device)
             preds_list.append(model(xb).cpu().numpy())
         preds = np.concatenate(preds_list, axis=0)
+
+    if bundle.get("predict_delta", False):
+        temp_idx = int(bundle.get("temp_col_idx", 1))
+        preds = preds + X[:, -1, temp_idx].astype(np.float32)
 
     _write_csv(out_dir / "pred_climate.csv", ids, preds, is_int=False)
 

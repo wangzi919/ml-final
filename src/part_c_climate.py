@@ -1,18 +1,15 @@
-"""[組員 3 / Part C 負責人] Part C: Jena Climate 氣溫時間序列預測與誤差分析。
+"""[組員 3 / Part C 負責人] Part C: Jena Climate 氣溫時間序列預測與誤差分析（優化版）。
 
-任務內容（對應 Spec Part C）：
-1. 嚴格依時間順序切分 train / val / held-out test（不可隨機切分，避免相鄰視窗資料洩漏）。
-2. 僅用訓練集統計量對 14 個氣象特徵進行標準化。
-3. Baseline Linear Regression：將每個樣本展平為 1,008 維 (72*14) 直接訓練。
-4. 訓練 Simple RNN、LSTM、GRU（輸入 72x14 序列，輸出 24 小時後氣溫），
-   使用 Early Stopping 並繪製 train / val loss 曲線、記錄停止的 epoch。
-5. 比較 4 個模型的 RMSE、MAE、參數量與訓練時間成一總表。
-6. 挑選誤差最大的前 20 筆樣本與繪製 predicted vs true 圖進行誤差型態分析。
-7. 儲存表現最佳的模型與標準化器至 models/climate_bundle.joblib (與 climate_rnn.pt)
-   供 predict.py 載入。
+優化重點：
+1. 殘差目標預測 (PREDICT_DELTA=True)：改為預測「24 小時後氣溫變化量 ΔT = y - T_last」，
+   推論時再加回 T_last，避免 RNN/LSTM/GRU 在極端高溫（>30°C）或低溫飽和。
+2. 加入權重衰減 (weight_decay=1e-3) 與 ReduceLROnPlateau 學習率排程抑制過擬合。
+3. 嚴格遵守實驗規則：先用 train/val 選模與調參並在 held-out test 評估產出報告圖表；
+   最終存檔至 models/ 供助教隱藏集評分的模型，再以選出之最佳架構與 best_epoch
+   在完整 climate_train.npz 上重訓，以涵蓋最新時間區段之天氣型態。
 
 執行方式：
-    python -m src.part_c_climate
+    python -u -m src.part_c_climate
 """
 
 from typing import Any
@@ -23,7 +20,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -45,15 +42,20 @@ from src.utils import (
     set_seed,
 )
 
-# TODO (組員 C): 調整序列模型超參數與 Early Stopping 耐心值，力拼 Spec Tier 3 (RMSE <= 3.0)
-# 若修改了 ClimateRNNModel 的網路結構（不只是 hidden_size/num_layers/dropout/rnn_type），請通知「組員 D」同步更新 predict.py。
+# 超參數設定
 BATCH_SIZE = 64
 MAX_EPOCHS = 50
-PATIENCE = 7
+PATIENCE = 8
 LR = 1e-3
+WEIGHT_DECAY = 1e-3
 HIDDEN_SIZE = 64
 NUM_LAYERS = 2
-DROPOUT = 0.2
+DROPOUT = 0.25
+
+# 殘差預測設定（climate_train.npz 第 1 欄為 'T (degC)'）
+PREDICT_DELTA = True
+TEMP_COL_IDX = 1
+RETRAIN_FINAL_ON_FULL_DATA = True
 
 
 class ClimateRNNModel(nn.Module):
@@ -65,7 +67,7 @@ class ClimateRNNModel(nn.Module):
         input_size: int = 14,
         hidden_size: int = 64,
         num_layers: int = 2,
-        dropout: float = 0.2,
+        dropout: float = 0.25,
     ) -> None:
         super().__init__()
         rnn_type_upper = rnn_type.upper()
@@ -84,11 +86,14 @@ class ClimateRNNModel(nn.Module):
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
+        self.norm = nn.LayerNorm(hidden_size)
+        self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out, _ = self.rnn(x)
-        return self.head(out[:, -1, :]).squeeze(-1)
+        last_hidden = self.drop(self.norm(out[:, -1, :]))
+        return self.head(last_hidden).squeeze(-1)
 
 
 def scale_sequences(
@@ -115,15 +120,18 @@ def train_rnn_with_early_stopping(
     train_loader: DataLoader,
     val_loader: DataLoader,
     device: torch.device,
-) -> tuple[dict[str, list[float]], dict[str, torch.Tensor], int, float]:
-    """Train sequence model with MSE loss and Early Stopping on validation loss."""
+) -> tuple[dict[str, list[float]], dict[str, torch.Tensor], int, int, float]:
+    """Train sequence model with MSE loss, ReduceLROnPlateau, and Early Stopping."""
     criterion = nn.MSELoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=1e-4)
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=3
+    )
 
     history: dict[str, list[float]] = {"train_rmse": [], "val_rmse": []}
     best_val_loss = float("inf")
     best_state: dict[str, torch.Tensor] = {}
-    best_epoch = 0
+    best_epoch = 1
     no_improve = 0
     stopped_epoch = MAX_EPOCHS
 
@@ -157,6 +165,7 @@ def train_rnn_with_early_stopping(
             va_rmse = float(np.sqrt(va_loss))
             history["train_rmse"].append(tr_rmse)
             history["val_rmse"].append(va_rmse)
+            scheduler.step(va_loss)
 
             if epoch == 1 or epoch % 5 == 0:
                 print(
@@ -174,10 +183,13 @@ def train_rnn_with_early_stopping(
                 no_improve += 1
                 if no_improve >= PATIENCE:
                     stopped_epoch = epoch
-                    print(f"    Early stopping triggered at epoch {epoch} (best={best_epoch})")
+                    print(
+                        f"    Early stopping triggered at epoch {epoch} (best={best_epoch})",
+                        flush=True,
+                    )
                     break
 
-    return history, best_state, stopped_epoch, t_train.elapsed
+    return history, best_state, best_epoch, stopped_epoch, t_train.elapsed
 
 
 @torch.no_grad()
@@ -190,31 +202,78 @@ def predict_seq(model: nn.Module, X: np.ndarray, device: torch.device) -> np.nda
     return np.concatenate(preds, axis=0)
 
 
+def retrain_full_rnn(
+    X_full: np.ndarray,
+    y_full: np.ndarray,
+    kwargs: dict[str, Any],
+    epochs: int,
+    device: torch.device,
+) -> tuple[StandardScaler, dict[str, torch.Tensor]]:
+    """Retrain the chosen RNN architecture on full climate_train.npz for final submission."""
+    n_all, seq_len, n_feat = X_full.shape
+    full_scaler = StandardScaler()
+    X_full_s = (
+        full_scaler.fit_transform(X_full.reshape(-1, n_feat))
+        .reshape(n_all, seq_len, n_feat)
+        .astype(np.float32)
+    )
+    target = y_full - X_full[:, -1, TEMP_COL_IDX] if PREDICT_DELTA else y_full
+
+    set_seed(SEED)
+    model = ClimateRNNModel(**kwargs).to(device)
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    loader = make_seq_loader(X_full_s, target, BATCH_SIZE, shuffle=True)
+
+    for _ in range(max(1, epochs)):
+        model.train()
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(xb), yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+        scheduler.step()
+
+    final_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+    return full_scaler, final_state
+
+
 def main() -> None:
     set_seed(SEED)
     ensure_dirs()
     device = get_device()
-    print(f"[Part C] 使用運算裝置: {device}")
+    print(f"[Part C] 使用運算裝置: {device} | PREDICT_DELTA={PREDICT_DELTA}", flush=True)
 
     X, y = load_climate()
     X_train, y_train, X_val, y_val, X_test, y_test, split_info = split_climate_time_order(X, y)
-    print(f"[Part C] 時間序切分資訊: {split_info}")
+    print(f"[Part C] 時間序切分資訊: {split_info}", flush=True)
 
     X_tr, X_va, X_te, scaler = scale_sequences(X_train, X_val, X_test)
+
+    # 目標轉換：若 PREDICT_DELTA=True，訓練目標為 ΔT = y - T_last
+    t_last_tr = X_train[:, -1, TEMP_COL_IDX]
+    t_last_va = X_val[:, -1, TEMP_COL_IDX]
+    t_last_te = X_test[:, -1, TEMP_COL_IDX]
+
+    y_tr_target = (y_train - t_last_tr) if PREDICT_DELTA else y_train
+    y_va_target = (y_val - t_last_va) if PREDICT_DELTA else y_val
 
     comparison_rows: list[dict[str, Any]] = []
     model_preds_test: dict[str, np.ndarray] = {}
     val_scores: dict[str, float] = {}
 
-    # 1. Baseline Linear Regression (使用小 alpha 的 Ridge 或 LinearRegression 避免共線性爆炸，預設 LinearRegression 規範)
-    # TODO (組員 C): Spec 要求 Linear Regression baseline；此處使用 LinearRegression（若遇共線性可記錄並比較 Ridge）
-    from sklearn.linear_model import LinearRegression
-
+    # 1. Baseline Linear Regression
     lin = LinearRegression()
     with Timer() as t_lin:
-        lin.fit(X_tr.reshape(len(X_tr), -1), y_train)
-    lin_val_pred = lin.predict(X_va.reshape(len(X_va), -1))
-    lin_test_pred = lin.predict(X_te.reshape(len(X_te), -1))
+        lin.fit(X_tr.reshape(len(X_tr), -1), y_tr_target)
+    lin_val_raw = lin.predict(X_va.reshape(len(X_va), -1))
+    lin_test_raw = lin.predict(X_te.reshape(len(X_te), -1))
+    lin_val_pred = (t_last_va + lin_val_raw) if PREDICT_DELTA else lin_val_raw
+    lin_test_pred = (t_last_te + lin_test_raw) if PREDICT_DELTA else lin_test_raw
+
     lin_val_m = regression_metrics(y_val, lin_val_pred)
     lin_test_m = regression_metrics(y_test, lin_test_pred)
     comparison_rows.append({
@@ -228,18 +287,18 @@ def main() -> None:
     })
     model_preds_test["LinearRegression"] = lin_test_pred
     val_scores["LinearRegression"] = lin_val_m["rmse"]
-    _ = Ridge  # keep optional import
 
     # 2. Simple RNN, LSTM, GRU
-    train_loader = make_seq_loader(X_tr, y_train, BATCH_SIZE, shuffle=True)
-    val_loader = make_seq_loader(X_va, y_val, BATCH_SIZE, shuffle=False)
+    train_loader = make_seq_loader(X_tr, y_tr_target, BATCH_SIZE, shuffle=True)
+    val_loader = make_seq_loader(X_va, y_va_target, BATCH_SIZE, shuffle=False)
 
     rnn_histories: dict[str, dict[str, list[float]]] = {}
     rnn_checkpoints: dict[str, dict[str, Any]] = {}
+    best_epochs: dict[str, int] = {}
     stop_epochs: dict[str, int] = {}
 
     for rnn_type in ["RNN", "LSTM", "GRU"]:
-        print(f"[Part C] 訓練 {rnn_type} ...")
+        print(f"[Part C] 訓練 {rnn_type} ...", flush=True)
         set_seed(SEED)
         kwargs = {
             "rnn_type": rnn_type,
@@ -249,17 +308,21 @@ def main() -> None:
             "dropout": DROPOUT,
         }
         model = ClimateRNNModel(**kwargs).to(device)
-        hist, best_state, stop_ep, train_sec = train_rnn_with_early_stopping(
+        hist, best_state, best_ep, stop_ep, train_sec = train_rnn_with_early_stopping(
             model, train_loader, val_loader, device
         )
         model.load_state_dict(best_state)
 
-        va_pred = predict_seq(model, X_va, device)
-        te_pred = predict_seq(model, X_te, device)
+        va_raw = predict_seq(model, X_va, device)
+        te_raw = predict_seq(model, X_te, device)
+        va_pred = (t_last_va + va_raw) if PREDICT_DELTA else va_raw
+        te_pred = (t_last_te + te_raw) if PREDICT_DELTA else te_raw
+
         va_m = regression_metrics(y_val, va_pred)
         te_m = regression_metrics(y_test, te_pred)
 
         rnn_histories[rnn_type] = hist
+        best_epochs[rnn_type] = best_ep
         stop_epochs[rnn_type] = stop_ep
         rnn_checkpoints[rnn_type] = {"state_dict": best_state, "model_kwargs": kwargs}
         model_preds_test[rnn_type] = te_pred
@@ -292,36 +355,60 @@ def main() -> None:
     # 模型比較總表
     df_comp = pd.DataFrame(comparison_rows).sort_values(by="Val RMSE", ascending=True)
     df_comp.to_csv(PART_C_OUT_DIR / "c_model_comparison.csv", index=False)
-    print("\n[Part C] 氣溫預測模型比較表：")
-    print(df_comp.to_string(index=False))
+    print("\n[Part C] 氣溫預測模型比較表：", flush=True)
+    print(df_comp.to_string(index=False), flush=True)
 
-    # 依驗證集 RMSE 選擇最佳模型並儲存至 models/
+    # 依驗證集 RMSE 選擇最佳模型，並於完整訓練集重訓以涵蓋最新時段
     best_name = min(val_scores, key=lambda k: val_scores[k])
     if best_name == "LinearRegression":
+        final_scaler = scaler
+        final_lin = lin
+        if RETRAIN_FINAL_ON_FULL_DATA:
+            n_all, seq_len, n_feat = X.shape
+            final_scaler = StandardScaler()
+            X_full_s = final_scaler.fit_transform(X.reshape(-1, n_feat)).reshape(n_all, -1)
+            y_full_t = (y - X[:, -1, TEMP_COL_IDX]) if PREDICT_DELTA else y
+            final_lin = LinearRegression().fit(X_full_s, y_full_t)
         joblib.dump(
             {
-                "scaler": scaler,
+                "scaler": final_scaler,
                 "model_type": "sklearn",
                 "model_name": best_name,
-                "model": lin,
+                "model": final_lin,
+                "predict_delta": PREDICT_DELTA,
+                "temp_col_idx": TEMP_COL_IDX,
             },
             CLIMATE_BUNDLE_PATH,
         )
     else:
+        final_scaler = scaler
+        final_ckpt = rnn_checkpoints[best_name]
+        if RETRAIN_FINAL_ON_FULL_DATA:
+            print(
+                f"[Part C] 以最佳架構 {best_name} (epochs={best_epochs[best_name]}) "
+                "在完整 climate_train.npz 重訓最終模型...",
+                flush=True,
+            )
+            final_scaler, final_state = retrain_full_rnn(
+                X, y, final_ckpt["model_kwargs"], best_epochs[best_name], device
+            )
+            final_ckpt = {"state_dict": final_state, "model_kwargs": final_ckpt["model_kwargs"]}
         joblib.dump(
             {
-                "scaler": scaler,
+                "scaler": final_scaler,
                 "model_type": "pytorch",
                 "model_name": best_name,
                 "model": None,
+                "predict_delta": PREDICT_DELTA,
+                "temp_col_idx": TEMP_COL_IDX,
             },
             CLIMATE_BUNDLE_PATH,
         )
-        torch.save(rnn_checkpoints[best_name], CLIMATE_RNN_MODEL_PATH)
+        torch.save(final_ckpt, CLIMATE_RNN_MODEL_PATH)
 
-    print(f"[Part C] 已儲存最佳氣溫模型 ({best_name}) 至 {CLIMATE_BUNDLE_PATH}")
+    print(f"[Part C] 已儲存最佳氣溫模型 ({best_name}) 至 {CLIMATE_BUNDLE_PATH}", flush=True)
 
-    # 誤差分析：Predicted vs True 與 Top 20 最大誤差樣本
+    # 誤差分析：使用切分訓練後在 held-out test set 之預測
     best_test_pred = model_preds_test[best_name]
     abs_errors = np.abs(y_test - best_test_pred)
     top20_idx = np.argsort(abs_errors)[::-1][:20]
@@ -332,7 +419,7 @@ def main() -> None:
         "true_temp_C": y_test[top20_idx],
         "pred_temp_C": best_test_pred[top20_idx],
         "abs_error_C": abs_errors[top20_idx],
-        "last_hour_temp_raw": X_test[top20_idx, -1, 1] if X_test.shape[2] > 1 else np.nan,
+        "last_hour_temp_raw": X_test[top20_idx, -1, TEMP_COL_IDX],
     })
     df_top20.to_csv(PART_C_OUT_DIR / "c_top20_errors.csv", index=False)
 
@@ -359,6 +446,9 @@ def main() -> None:
         {
             "split_info": split_info,
             "best_model_name": best_name,
+            "predict_delta": PREDICT_DELTA,
+            "retrained_on_full_data": RETRAIN_FINAL_ON_FULL_DATA,
+            "best_epochs": best_epochs,
             "stop_epochs": stop_epochs,
         },
         PART_C_OUT_DIR / "c_climate_summary.json",
