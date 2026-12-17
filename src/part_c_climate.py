@@ -59,41 +59,119 @@ RETRAIN_FINAL_ON_FULL_DATA = True
 
 
 class ClimateRNNModel(nn.Module):
-    """Sequence model supporting Simple RNN, LSTM, and GRU for temperature forecasting."""
+    """結合物理趨勢特徵（氣壓變化率、溫差動量、風向向量）與 Conv1D + RNN + Attention 的氣溫預測模型。"""
 
     def __init__(
         self,
-        rnn_type: str = "LSTM",
+        rnn_type: str = "GRU",
         input_size: int = 14,
-        hidden_size: int = 64,
+        hidden_size: int = 96,
         num_layers: int = 2,
         dropout: float = 0.25,
     ) -> None:
         super().__init__()
+        # 原始 14 維 + 額外物理工程特徵 10 維 = 24 維
+        # (註：Jena Climate 常見欄位順序：0:p, 1:T, 2:Tpot, 3:Tdew, 4:rh, 5:VPmax, 6:VPact, 7:VPdef, 8:sh, 9:H2OC, 10:rho, 11:wv, 12:max.wv, 13:wd)
+        aug_input_size = input_size + 10
+
+        # 局部時序卷積：專門捕捉冷鋒/暖鋒過境前幾小時的氣壓、風速與溫度劇烈斜率
+        self.conv = nn.Sequential(
+            nn.Conv1d(aug_input_size, hidden_size, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+        )
+
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
             self.rnn = nn.RNN(
-                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "LSTM":
             self.rnn = nn.LSTM(
-                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "GRU":
             self.rnn = nn.GRU(
-                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                hidden_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
-        self.norm = nn.LayerNorm(hidden_size)
+
+        # 時序 Attention 權重層：讓模型自己抓過去 24h / 48h / 72h 關鍵轉折點
+        self.attn = nn.Linear(hidden_size, 1)
+
+        # 拼接 [最後一步隱狀態 + 24小時前隱狀態 + Attention加權隱狀態]
+        self.norm = nn.LayerNorm(hidden_size * 3)
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Linear(hidden_size, 1)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size * 3, hidden_size),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_size, 1),
+        )
+
+    def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
+        """在标准化後的序列上計算一階/跨日差分與風向分量（不影響外部輸入維度）。"""
+        # x shape: (B, T, 14)
+        p = x[:, :, 0:1]      # 氣壓 (已標準化)
+        t = x[:, :, 1:2]      # 氣溫 (已標準化)
+        rh = x[:, :, 4:5]     # 相對濕度
+        wv = x[:, :, 11:12]   # 風速
+        wd = x[:, :, 13:14]   # 風向
+
+        # 1. 1小時變化率（捕捉氣壓驟降、氣溫急跌）
+        dp_1h = torch.zeros_like(p)
+        dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
+
+        dt_1h = torch.zeros_like(t)
+        dt_1h[:, 1:, :] = t[:, 1:, :] - t[:, :-1, :]
+
+        # 2. 6小時趨勢斜率（中尺度鋒面逼近訊號）
+        dp_6h = torch.zeros_like(p)
+        dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
+
+        dt_6h = torch.zeros_like(t)
+        dt_6h[:, 6:, :] = t[:, 6:, :] - t[:, :-6, :]
+
+        # 3. 24小時與48小時跨日溫差/氣壓差（消除日夜週期干擾，直接看天氣系統演變）
+        dt_24h = torch.zeros_like(t)
+        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
+
+        dp_24h = torch.zeros_like(p)
+        dp_24h[:, 24:, :] = p[:, 24:, :] - p[:, :-24, :]
+
+        dt_48h = torch.zeros_like(t)
+        dt_48h[:, 48:, :] = t[:, 48:, :] - t[:, :-48, :]
+
+        # 4. 風速與風向交互項 + 濕度變化
+        drh_6h = torch.zeros_like(rh)
+        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
+
+        wind_sin = wv * torch.sin(wd)
+        wind_cos = wv * torch.cos(wd)
+
+        return torch.cat(
+            [x, dp_1h, dt_1h, dp_6h, dt_6h, dt_24h, dp_24h, dt_48h, drh_6h, wind_sin, wind_cos],
+            dim=-1,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.rnn(x)
-        last_hidden = self.drop(self.norm(out[:, -1, :]))
-        return self.head(last_hidden).squeeze(-1)
+        x_aug = self._extract_physics_features(x)          # (B, T, 24)
+        x_conv = self.conv(x_aug.transpose(1, 2)).transpose(1, 2)  # (B, T, H)
+        out, _ = self.rnn(x_conv)                          # (B, T, H)
+
+        # Attention 加權聚合
+        attn_weights = torch.softmax(self.attn(out), dim=1)  # (B, T, 1)
+        context = torch.sum(out * attn_weights, dim=1)       # (B, H)
+
+        # 拼接「當前最後一步」、「24小時前同期」、「全局注意力特徵」
+        last_hidden = out[:, -1, :]
+        prev24_hidden = out[:, -24, :] if out.size(1) >= 24 else out[:, 0, :]
+        combined = torch.cat([last_hidden, prev24_hidden, context], dim=-1)
+
+        feat = self.drop(self.norm(combined))
+        return self.head(feat).squeeze(-1)
 
 
 def scale_sequences(
