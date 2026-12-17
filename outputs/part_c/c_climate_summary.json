@@ -18,9 +18,16 @@
     "n_test": 1532
   },
   "best_model_name": "LSTM",
+  "predict_delta": true,
+  "retrained_on_full_data": true,
+  "best_epochs": {
+    "RNN": 10,
+    "LSTM": 13,
+    "GRU": 14
+  },
   "stop_epochs": {
-    "RNN": 28,
-    "LSTM": 26,
-    "GRU": 33
+    "RNN": 20,
+    "LSTM": 23,
+    "GRU": 24
   }
 }
