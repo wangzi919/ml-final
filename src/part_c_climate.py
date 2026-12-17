@@ -158,6 +158,13 @@ def train_rnn_with_early_stopping(
             history["train_rmse"].append(tr_rmse)
             history["val_rmse"].append(va_rmse)
 
+            if epoch == 1 or epoch % 5 == 0:
+                print(
+                    f"    Epoch {epoch:02d}/{MAX_EPOCHS:02d} | "
+                    f"train_rmse={tr_rmse:.4f}, val_rmse={va_rmse:.4f}",
+                    flush=True,
+                )
+
             if va_loss < best_val_loss - 1e-5:
                 best_val_loss = va_loss
                 best_epoch = epoch

@@ -1,0 +1,26 @@
+{
+  "split_info": {
+    "total_samples": 10215,
+    "train_range": [
+      0,
+      7151
+    ],
+    "val_range": [
+      7151,
+      8683
+    ],
+    "test_range": [
+      8683,
+      10215
+    ],
+    "n_train": 7151,
+    "n_val": 1532,
+    "n_test": 1532
+  },
+  "best_model_name": "LSTM",
+  "stop_epochs": {
+    "RNN": 28,
+    "LSTM": 26,
+    "GRU": 33
+  }
+}
