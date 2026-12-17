@@ -61,33 +61,65 @@ class CIFARCNN(nn.Module):
         x = self.features(x)
         return self.classifier(x)
 
+def extract_climate_features(X: np.ndarray) -> np.ndarray:
+    """Clean < -900 outliers and extract 12 orthogonal physical/derived features before scaling."""
+    X_clean = np.where(X < -900.0, 0.0, X).astype(np.float32)
+
+    p = X_clean[:, :, 0:1]
+    t = X_clean[:, :, 1:2]
+    tdew = X_clean[:, :, 3:4]
+    rh = X_clean[:, :, 4:5]
+    vpdef = X_clean[:, :, 7:8]
+    wv = X_clean[:, :, 11:12]
+    wd_rad = np.deg2rad(X_clean[:, :, 13:14])
+
+    wx = wv * np.cos(wd_rad)
+    wy = wv * np.sin(wd_rad)
+    t_minus_tdew = t - tdew
+
+    dp_6h = np.zeros_like(p)
+    dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
+
+    dt_24h = np.zeros_like(t)
+    dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
+
+    csum = np.cumsum(t, axis=1)
+    t_mean_24h = np.empty_like(t)
+    t_mean_24h[:, :24, :] = csum[:, :24, :] / np.arange(1, 25, dtype=np.float32)[None, :, None]
+    t_mean_24h[:, 24:, :] = (csum[:, 24:, :] - csum[:, :-24, :]) / 24.0
+    t_dev_24h = t - t_mean_24h
+
+    return np.concatenate(
+        [p, t, tdew, rh, vpdef, wv, wx, wy, t_minus_tdew, dp_6h, dt_24h, t_dev_24h],
+        axis=-1,
+    ).astype(np.float32)
+
+
 class ClimateRNNModel(nn.Module):
-    """Sequence model matching src/part_c_climate.py (7 core features + diffs + RNN + Attention)."""
+    """Sequence model matching src/part_c_climate.py (12 clean features -> RNN/LSTM/GRU -> Attention)."""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
-        input_size: int = 15,
+        input_size: int = 12,
         hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        _ = input_size
-        aug_input_size = 17
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
             self.rnn = nn.RNN(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "LSTM":
             self.rnn = nn.LSTM(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "GRU":
             self.rnn = nn.GRU(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
@@ -96,47 +128,8 @@ class ClimateRNNModel(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size * 2, 1)
 
-    def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
-        p = x[:, :, 0:1]
-        t = x[:, :, 1:2]
-        rh = x[:, :, 4:5]
-        vpdef = x[:, :, 7:8]
-        wv = x[:, :, 11:12]
-        wx = x[:, :, 13:14]
-        wy = x[:, :, 14:15]
-        core = torch.cat([p, t, rh, vpdef, wv, wx, wy], dim=-1)
-
-        dp_1h = torch.zeros_like(p)
-        dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
-        dt_1h = torch.zeros_like(t)
-        dt_1h[:, 1:, :] = t[:, 1:, :] - t[:, :-1, :]
-
-        dp_6h = torch.zeros_like(p)
-        dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
-        dt_6h = torch.zeros_like(t)
-        dt_6h[:, 6:, :] = t[:, 6:, :] - t[:, :-6, :]
-        drh_6h = torch.zeros_like(rh)
-        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
-        dvp_6h = torch.zeros_like(vpdef)
-        dvp_6h[:, 6:, :] = vpdef[:, 6:, :] - vpdef[:, :-6, :]
-        dwv_6h = torch.zeros_like(wv)
-        dwv_6h[:, 6:, :] = wv[:, 6:, :] - wv[:, :-6, :]
-
-        dp_24h = torch.zeros_like(p)
-        dp_24h[:, 24:, :] = p[:, 24:, :] - p[:, :-24, :]
-        dt_24h = torch.zeros_like(t)
-        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
-        dt_48h = torch.zeros_like(t)
-        dt_48h[:, 48:, :] = t[:, 48:, :] - t[:, :-48, :]
-
-        return torch.cat(
-            [core, dp_1h, dt_1h, dp_6h, dt_6h, drh_6h, dvp_6h, dwv_6h, dp_24h, dt_24h, dt_48h],
-            dim=-1,
-        )
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_aug = self._extract_physics_features(x)
-        out, _ = self.rnn(x_aug)
+        out, _ = self.rnn(x)
         attn_weights = torch.softmax(self.attn(out), dim=1)
         context = torch.sum(out * attn_weights, dim=1)
         last_hidden = out[:, -1, :]
@@ -287,8 +280,9 @@ def predict_climate(
     npz = np.load(data_dir / "climate_hidden_X.npz")
     ids, X = npz["id"], npz["X"]
 
-    X_in = X
-    if bundle.get("wind_vector_transform", False):
+    if bundle.get("feature_mode") == "extract_v2":
+        X_in = extract_climate_features(X)
+    elif bundle.get("wind_vector_transform", False):
         wd_rad = np.deg2rad(X[:, :, 13:14])
         wv = X[:, :, 11:12]
         wx = wv * np.cos(wd_rad)
@@ -296,6 +290,8 @@ def predict_climate(
         X_out = X.copy()
         X_out[:, :, 13:14] = wx
         X_in = np.concatenate([X_out, wy], axis=-1)
+    else:
+        X_in = X
 
     n, seq_len, n_feat = X_in.shape
     X_scaled = (

@@ -53,55 +53,81 @@ NUM_LAYERS = 2
 DROPOUT = 0.30
 LOSS_DELTA_WEIGHT = 0.08  # 加權 MSE 係數（重視劇烈變天樣本，但不過度影響平穩樣本）
 
-# 殘差預測與風向向量設定（climate_train.npz 第 1 欄為 'T (degC)'）
+# 殘差預測與特徵工程設定（climate_train.npz 第 1 欄為 'T (degC)'）
 PREDICT_DELTA = True
 TEMP_COL_IDX = 1
-WIND_VECTOR_TRANSFORM = True
+FEATURE_MODE = "extract_v2"
 RETRAIN_FINAL_ON_FULL_DATA = True
 ALLOW_ENSEMBLE_IF_BEST = True  # 若 RNN+LSTM+GRU 平均在 Val RMSE 勝出，則存為最終模型
 
 
-def transform_wind_features(X: np.ndarray) -> np.ndarray:
-    """標準化前將風速 (11) 與風向角度 (13) 轉為物理風向量 (Wx, Wy)，消除 0°/360° 斷點。"""
-    if not WIND_VECTOR_TRANSFORM:
-        return X
-    wd_rad = np.deg2rad(X[:, :, 13:14])
-    wv = X[:, :, 11:12]
+def extract_features(X: np.ndarray) -> np.ndarray:
+    """在 StandardScaler 之前清洗異常值並萃取 12 個無冗餘物理與衍生特徵。
+
+    原始欄位索引：0:p, 1:T, 3:Tdew, 4:rh, 7:VPdef, 11:wv, 13:wd
+    輸出 12 維特徵：
+      0: p, 1: T, 2: Tdew, 3: rh, 4: VPdef, 5: wv,
+      6: Wx (wv*cos(wd)), 7: Wy (wv*sin(wd)),
+      8: T - Tdew, 9: dp_6h, 10: dt_24h, 11: T - mean(T_24h)
+    """
+    X_clean = np.where(X < -900.0, 0.0, X).astype(np.float32)
+
+    p = X_clean[:, :, 0:1]
+    t = X_clean[:, :, 1:2]
+    tdew = X_clean[:, :, 3:4]
+    rh = X_clean[:, :, 4:5]
+    vpdef = X_clean[:, :, 7:8]
+    wv = X_clean[:, :, 11:12]
+    wd_rad = np.deg2rad(X_clean[:, :, 13:14])
+
     wx = wv * np.cos(wd_rad)
     wy = wv * np.sin(wd_rad)
-    X_out = X.copy()
-    X_out[:, :, 13:14] = wx
-    return np.concatenate([X_out, wy], axis=-1)
+    t_minus_tdew = t - tdew
+
+    dp_6h = np.zeros_like(p)
+    dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
+
+    dt_24h = np.zeros_like(t)
+    dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
+
+    # 過去 24 小時滑動平均氣溫偏離度 T - mean(T_24h)
+    csum = np.cumsum(t, axis=1)
+    t_mean_24h = np.empty_like(t)
+    t_mean_24h[:, :24, :] = csum[:, :24, :] / np.arange(1, 25, dtype=np.float32)[None, :, None]
+    t_mean_24h[:, 24:, :] = (csum[:, 24:, :] - csum[:, :-24, :]) / 24.0
+    t_dev_24h = t - t_mean_24h
+
+    return np.concatenate(
+        [p, t, tdew, rh, vpdef, wv, wx, wy, t_minus_tdew, dp_6h, dt_24h, t_dev_24h],
+        axis=-1,
+    ).astype(np.float32)
 
 
 class ClimateRNNModel(nn.Module):
-    """精簡版序列模型：7 個核心物理量 (p, T, rh, VPdef, wv, Wx, Wy) + 10 維差分 (17 維) -> RNN/LSTM/GRU -> Attention。"""
+    """精簡版序列模型：吃入 extract_features 產生的 12 維無冗餘特徵 -> RNN/LSTM/GRU -> Attention。"""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
-        input_size: int = 15,
+        input_size: int = 12,
         hidden_size: int = 40,
         num_layers: int = 2,
         dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        _ = input_size  # 保留介面相容性
-        aug_input_size = 17
-
         rnn_type_upper = rnn_type.upper()
         eff_dropout = dropout if num_layers > 1 else 0.0
         if rnn_type_upper == "RNN":
             self.rnn = nn.RNN(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "LSTM":
             self.rnn = nn.LSTM(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         elif rnn_type_upper == "GRU":
             self.rnn = nn.GRU(
-                aug_input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
+                input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=eff_dropout
             )
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
@@ -111,59 +137,12 @@ class ClimateRNNModel(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size * 2, 1)
 
-    def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
-        """抽取 7 個核心正交物理量 (p, T, rh, VPdef, wv, Wx, Wy) 及其 1h/6h/24h/48h 差分斜率。"""
-        # x shape: (B, T, 15) -> 0:p, 1:T, 4:rh, 7:VPdef, 11:wv, 13:Wx, 14:Wy
-        p = x[:, :, 0:1]
-        t = x[:, :, 1:2]
-        rh = x[:, :, 4:5]
-        vpdef = x[:, :, 7:8]
-        wv = x[:, :, 11:12]
-        wx = x[:, :, 13:14]
-        wy = x[:, :, 14:15]
-        core = torch.cat([p, t, rh, vpdef, wv, wx, wy], dim=-1)  # 7 維
-
-        # 1h 變化率 (2 維)
-        dp_1h = torch.zeros_like(p)
-        dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
-        dt_1h = torch.zeros_like(t)
-        dt_1h[:, 1:, :] = t[:, 1:, :] - t[:, :-1, :]
-
-        # 6h 趨勢斜率 (5 維)
-        dp_6h = torch.zeros_like(p)
-        dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
-        dt_6h = torch.zeros_like(t)
-        dt_6h[:, 6:, :] = t[:, 6:, :] - t[:, :-6, :]
-        drh_6h = torch.zeros_like(rh)
-        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
-        dvp_6h = torch.zeros_like(vpdef)
-        dvp_6h[:, 6:, :] = vpdef[:, 6:, :] - vpdef[:, :-6, :]
-        dwv_6h = torch.zeros_like(wv)
-        dwv_6h[:, 6:, :] = wv[:, 6:, :] - wv[:, :-6, :]
-
-        # 24h / 48h 跨日演變 (3 維)
-        dp_24h = torch.zeros_like(p)
-        dp_24h[:, 24:, :] = p[:, 24:, :] - p[:, :-24, :]
-        dt_24h = torch.zeros_like(t)
-        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
-        dt_48h = torch.zeros_like(t)
-        dt_48h[:, 48:, :] = t[:, 48:, :] - t[:, :-48, :]
-
-        return torch.cat(
-            [core, dp_1h, dt_1h, dp_6h, dt_6h, drh_6h, dvp_6h, dwv_6h, dp_24h, dt_24h, dt_48h],
-            dim=-1,
-        )
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_aug = self._extract_physics_features(x)                  # (B, T, 15)
-        out, _ = self.rnn(x_aug)                                   # (B, T, H)
-
+        out, _ = self.rnn(x)                                       # (B, T, H)
         attn_weights = torch.softmax(self.attn(out), dim=1)        # (B, T, 1)
         context = torch.sum(out * attn_weights, dim=1)             # (B, H)
-
         last_hidden = out[:, -1, :]
         combined = torch.cat([last_hidden, context], dim=-1)
-
         feat = self.drop(self.norm(combined))
         return self.head(feat).squeeze(-1)
 
@@ -284,7 +263,7 @@ def retrain_full_rnn(
     device: torch.device,
 ) -> tuple[StandardScaler, dict[str, torch.Tensor]]:
     """Retrain the chosen RNN architecture on full climate_train.npz for final submission."""
-    X_full_w = transform_wind_features(X_full)
+    X_full_w = extract_features(X_full)
     n_all, seq_len, n_feat = X_full_w.shape
     full_scaler = StandardScaler()
     X_full_s = (
@@ -329,9 +308,9 @@ def main() -> None:
     X_train, y_train, X_val, y_val, X_test, y_test, split_info = split_climate_time_order(X, y)
     print(f"[Part C] 時間序切分資訊: {split_info}", flush=True)
 
-    X_train_w = transform_wind_features(X_train)
-    X_val_w = transform_wind_features(X_val)
-    X_test_w = transform_wind_features(X_test)
+    X_train_w = extract_features(X_train)
+    X_val_w = extract_features(X_val)
+    X_test_w = extract_features(X_test)
     X_tr, X_va, X_te, scaler = scale_sequences(X_train_w, X_val_w, X_test_w)
 
     # 目標轉換：若 PREDICT_DELTA=True，訓練目標為 ΔT = y - T_last
@@ -466,7 +445,7 @@ def main() -> None:
         final_scaler = scaler
         final_lin = lin
         if RETRAIN_FINAL_ON_FULL_DATA:
-            X_full_w = transform_wind_features(X)
+            X_full_w = extract_features(X)
             n_all, seq_len, n_feat = X_full_w.shape
             final_scaler = StandardScaler()
             X_full_s = final_scaler.fit_transform(X_full_w.reshape(-1, n_feat)).reshape(n_all, -1)
@@ -480,7 +459,7 @@ def main() -> None:
                 "model": final_lin,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
-                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
+                "feature_mode": FEATURE_MODE,
             },
             CLIMATE_BUNDLE_PATH,
         )
@@ -488,7 +467,7 @@ def main() -> None:
         final_scaler = scaler
         ensemble_ckpts = []
         if RETRAIN_FINAL_ON_FULL_DATA:
-            X_full_w = transform_wind_features(X)
+            X_full_w = extract_features(X)
             n_all, seq_len, n_feat = X_full_w.shape
             final_scaler = StandardScaler()
             final_scaler.fit(X_full_w.reshape(-1, n_feat))
@@ -516,7 +495,7 @@ def main() -> None:
                 "model": None,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
-                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
+                "feature_mode": FEATURE_MODE,
             },
             CLIMATE_BUNDLE_PATH,
         )
@@ -543,7 +522,7 @@ def main() -> None:
                 "model": None,
                 "predict_delta": PREDICT_DELTA,
                 "temp_col_idx": TEMP_COL_IDX,
-                "wind_vector_transform": WIND_VECTOR_TRANSFORM,
+                "feature_mode": FEATURE_MODE,
             },
             CLIMATE_BUNDLE_PATH,
         )
