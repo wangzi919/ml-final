@@ -50,7 +50,8 @@ LR = 1e-3
 WEIGHT_DECAY = 1e-3
 HIDDEN_SIZE = 64
 NUM_LAYERS = 2
-DROPOUT = 0.25
+DROPOUT = 0.30
+LOSS_DELTA_WEIGHT = 0.08  # 加權 MSE 係數（重視劇烈變天樣本，但不過度影響平穩樣本）
 
 # 殘差預測設定（climate_train.npz 第 1 欄為 'T (degC)'）
 PREDICT_DELTA = True
@@ -59,22 +60,21 @@ RETRAIN_FINAL_ON_FULL_DATA = True
 
 
 class ClimateRNNModel(nn.Module):
-    """結合物理趨勢特徵（氣壓變化率、溫差動量、風向向量）與 Conv1D + RNN + Attention 的氣溫預測模型。"""
+    """精簡正交物理特徵 (p, T, rh, VPdef, wv + 1h/6h/24h/48h 差分) + Conv1D + RNN + Attention。"""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
         input_size: int = 14,
-        hidden_size: int = 96,
+        hidden_size: int = 64,
         num_layers: int = 2,
-        dropout: float = 0.25,
+        dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        # 原始 14 維 + 額外物理工程特徵 10 維 = 24 維
-        # (註：Jena Climate 常見欄位順序：0:p, 1:T, 2:Tpot, 3:Tdew, 4:rh, 5:VPmax, 6:VPact, 7:VPdef, 8:sh, 9:H2OC, 10:rho, 11:wv, 12:max.wv, 13:wd)
-        aug_input_size = input_size + 10
+        # 5 個核心物理量 + 10 個跨尺度差分斜率 = 15 維（完全移除共線冗餘欄與標準化後 wd 三角雜訊）
+        _ = input_size  # 保留介面相容性（外部仍傳入 14 維）
+        aug_input_size = 15
 
-        # 局部時序卷積：專門捕捉冷鋒/暖鋒過境前幾小時的氣壓、風速與溫度劇烈斜率
         self.conv = nn.Sequential(
             nn.Conv1d(aug_input_size, hidden_size, kernel_size=3, padding=1),
             nn.GELU(),
@@ -98,10 +98,7 @@ class ClimateRNNModel(nn.Module):
         else:
             raise ValueError(f"Unsupported rnn_type: {rnn_type}")
 
-        # 時序 Attention 權重層：讓模型自己抓過去 24h / 48h / 72h 關鍵轉折點
         self.attn = nn.Linear(hidden_size, 1)
-
-        # 拼接 [最後一步隱狀態 + 24小時前隱狀態 + Attention加權隱狀態]
         self.norm = nn.LayerNorm(hidden_size * 3)
         self.drop = nn.Dropout(dropout)
         self.head = nn.Sequential(
@@ -112,62 +109,56 @@ class ClimateRNNModel(nn.Module):
         )
 
     def _extract_physics_features(self, x: torch.Tensor) -> torch.Tensor:
-        """在标准化後的序列上計算一階/跨日差分與風向分量（不影響外部輸入維度）。"""
-        # x shape: (B, T, 14)
-        p = x[:, :, 0:1]      # 氣壓 (已標準化)
-        t = x[:, :, 1:2]      # 氣溫 (已標準化)
-        rh = x[:, :, 4:5]     # 相對濕度
-        wv = x[:, :, 11:12]   # 風速
-        wd = x[:, :, 13:14]   # 風向
+        """僅抽取 5 個核心正交物理量 (p, T, rh, VPdef, wv) 及其 1h/6h/24h/48h 差分斜率。"""
+        # x shape: (B, T, 14) -> 0:p, 1:T, 4:rh, 7:VPdef, 11:wv
+        p = x[:, :, 0:1]
+        t = x[:, :, 1:2]
+        rh = x[:, :, 4:5]
+        vpdef = x[:, :, 7:8]
+        wv = x[:, :, 11:12]
+        core = torch.cat([p, t, rh, vpdef, wv], dim=-1)  # 5 維
 
-        # 1. 1小時變化率（捕捉氣壓驟降、氣溫急跌）
+        # 1h 變化率 (2 維)
         dp_1h = torch.zeros_like(p)
         dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
-
         dt_1h = torch.zeros_like(t)
         dt_1h[:, 1:, :] = t[:, 1:, :] - t[:, :-1, :]
 
-        # 2. 6小時趨勢斜率（中尺度鋒面逼近訊號）
+        # 6h 趨勢斜率 (5 維)
         dp_6h = torch.zeros_like(p)
         dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
-
         dt_6h = torch.zeros_like(t)
         dt_6h[:, 6:, :] = t[:, 6:, :] - t[:, :-6, :]
+        drh_6h = torch.zeros_like(rh)
+        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
+        dvp_6h = torch.zeros_like(vpdef)
+        dvp_6h[:, 6:, :] = vpdef[:, 6:, :] - vpdef[:, :-6, :]
+        dwv_6h = torch.zeros_like(wv)
+        dwv_6h[:, 6:, :] = wv[:, 6:, :] - wv[:, :-6, :]
 
-        # 3. 24小時與48小時跨日溫差/氣壓差（消除日夜週期干擾，直接看天氣系統演變）
-        dt_24h = torch.zeros_like(t)
-        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
-
+        # 24h / 48h 跨日演變 (3 維)
         dp_24h = torch.zeros_like(p)
         dp_24h[:, 24:, :] = p[:, 24:, :] - p[:, :-24, :]
-
+        dt_24h = torch.zeros_like(t)
+        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
         dt_48h = torch.zeros_like(t)
         dt_48h[:, 48:, :] = t[:, 48:, :] - t[:, :-48, :]
 
-        # 4. 風速與風向交互項 + 濕度變化
-        drh_6h = torch.zeros_like(rh)
-        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
-
-        wind_sin = wv * torch.sin(wd)
-        wind_cos = wv * torch.cos(wd)
-
         return torch.cat(
-            [x, dp_1h, dt_1h, dp_6h, dt_6h, dt_24h, dp_24h, dt_48h, drh_6h, wind_sin, wind_cos],
+            [core, dp_1h, dt_1h, dp_6h, dt_6h, drh_6h, dvp_6h, dwv_6h, dp_24h, dt_24h, dt_48h],
             dim=-1,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_aug = self._extract_physics_features(x)          # (B, T, 24)
+        x_aug = self._extract_physics_features(x)                  # (B, T, 15)
         x_conv = self.conv(x_aug.transpose(1, 2)).transpose(1, 2)  # (B, T, H)
-        out, _ = self.rnn(x_conv)                          # (B, T, H)
+        out, _ = self.rnn(x_conv)                                  # (B, T, H)
 
-        # Attention 加權聚合
-        attn_weights = torch.softmax(self.attn(out), dim=1)  # (B, T, 1)
-        context = torch.sum(out * attn_weights, dim=1)       # (B, H)
+        attn_weights = torch.softmax(self.attn(out), dim=1)        # (B, T, 1)
+        context = torch.sum(out * attn_weights, dim=1)             # (B, H)
 
-        # 拼接「當前最後一步」、「24小時前同期」、「全局注意力特徵」
         last_hidden = out[:, -1, :]
-        prev24_hidden = out[:, -24, :] if out.size(1) >= 24 else out[:, 0, :]
+        prev24_hidden = out[:, -25, :] if out.size(1) >= 25 else out[:, 0, :]
         combined = torch.cat([last_hidden, prev24_hidden, context], dim=-1)
 
         feat = self.drop(self.norm(combined))
@@ -221,11 +212,13 @@ def train_rnn_with_early_stopping(
                 xb, yb = xb.to(device), yb.to(device)
                 optimizer.zero_grad()
                 preds = model(xb)
-                loss = criterion(preds, yb)
+                sq_err = (preds - yb) ** 2
+                weights = 1.0 + LOSS_DELTA_WEIGHT * torch.abs(yb)
+                loss = torch.mean(weights * sq_err)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
-                tr_sq_err += loss.item() * len(yb)
+                tr_sq_err += sq_err.sum().item()
                 tr_n += len(yb)
 
             model.eval()
@@ -309,7 +302,10 @@ def retrain_full_rnn(
         for xb, yb in loader:
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
+            preds = model(xb)
+            sq_err = (preds - yb) ** 2
+            weights = 1.0 + LOSS_DELTA_WEIGHT * torch.abs(yb)
+            loss = torch.mean(weights * sq_err)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()

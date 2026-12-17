@@ -62,18 +62,19 @@ class CIFARCNN(nn.Module):
         return self.classifier(x)
 
 class ClimateRNNModel(nn.Module):
-    """Sequence model matching src/part_c_climate.py (Conv1D + RNN/LSTM/GRU + Attention)."""
+    """Sequence model matching src/part_c_climate.py (5 core features + diffs + Conv1D + RNN + Attention)."""
 
     def __init__(
         self,
         rnn_type: str = "GRU",
         input_size: int = 14,
-        hidden_size: int = 96,
+        hidden_size: int = 64,
         num_layers: int = 2,
-        dropout: float = 0.25,
+        dropout: float = 0.30,
     ) -> None:
         super().__init__()
-        aug_input_size = input_size + 10
+        _ = input_size
+        aug_input_size = 15
         self.conv = nn.Sequential(
             nn.Conv1d(aug_input_size, hidden_size, kernel_size=3, padding=1),
             nn.GELU(),
@@ -109,8 +110,9 @@ class ClimateRNNModel(nn.Module):
         p = x[:, :, 0:1]
         t = x[:, :, 1:2]
         rh = x[:, :, 4:5]
+        vpdef = x[:, :, 7:8]
         wv = x[:, :, 11:12]
-        wd = x[:, :, 13:14]
+        core = torch.cat([p, t, rh, vpdef, wv], dim=-1)
 
         dp_1h = torch.zeros_like(p)
         dp_1h[:, 1:, :] = p[:, 1:, :] - p[:, :-1, :]
@@ -121,23 +123,22 @@ class ClimateRNNModel(nn.Module):
         dp_6h[:, 6:, :] = p[:, 6:, :] - p[:, :-6, :]
         dt_6h = torch.zeros_like(t)
         dt_6h[:, 6:, :] = t[:, 6:, :] - t[:, :-6, :]
+        drh_6h = torch.zeros_like(rh)
+        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
+        dvp_6h = torch.zeros_like(vpdef)
+        dvp_6h[:, 6:, :] = vpdef[:, 6:, :] - vpdef[:, :-6, :]
+        dwv_6h = torch.zeros_like(wv)
+        dwv_6h[:, 6:, :] = wv[:, 6:, :] - wv[:, :-6, :]
 
-        dt_24h = torch.zeros_like(t)
-        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
         dp_24h = torch.zeros_like(p)
         dp_24h[:, 24:, :] = p[:, 24:, :] - p[:, :-24, :]
-
+        dt_24h = torch.zeros_like(t)
+        dt_24h[:, 24:, :] = t[:, 24:, :] - t[:, :-24, :]
         dt_48h = torch.zeros_like(t)
         dt_48h[:, 48:, :] = t[:, 48:, :] - t[:, :-48, :]
 
-        drh_6h = torch.zeros_like(rh)
-        drh_6h[:, 6:, :] = rh[:, 6:, :] - rh[:, :-6, :]
-
-        wind_sin = wv * torch.sin(wd)
-        wind_cos = wv * torch.cos(wd)
-
         return torch.cat(
-            [x, dp_1h, dt_1h, dp_6h, dt_6h, dt_24h, dp_24h, dt_48h, drh_6h, wind_sin, wind_cos],
+            [core, dp_1h, dt_1h, dp_6h, dt_6h, drh_6h, dvp_6h, dwv_6h, dp_24h, dt_24h, dt_48h],
             dim=-1,
         )
 
@@ -148,7 +149,7 @@ class ClimateRNNModel(nn.Module):
         attn_weights = torch.softmax(self.attn(out), dim=1)
         context = torch.sum(out * attn_weights, dim=1)
         last_hidden = out[:, -1, :]
-        prev24_hidden = out[:, -24, :] if out.size(1) >= 24 else out[:, 0, :]
+        prev24_hidden = out[:, -25, :] if out.size(1) >= 25 else out[:, 0, :]
         combined = torch.cat([last_hidden, prev24_hidden, context], dim=-1)
         feat = self.drop(self.norm(combined))
         return self.head(feat).squeeze(-1)
