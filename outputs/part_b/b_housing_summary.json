@@ -1,0 +1,37 @@
+{
+  "split_sizes": {
+    "train": 13048,
+    "val": 2796,
+    "test": 2796
+  },
+  "feature_names": [
+    "longitude",
+    "latitude",
+    "housing_median_age",
+    "total_rooms",
+    "total_bedrooms",
+    "population",
+    "households",
+    "median_income"
+  ],
+  "best_model_name": "RandomForest(n=300,mf=0.75)",
+  "best_poly_degree": 3,
+  "best_ridge_alpha": 10.0,
+  "best_lasso_alpha": 0.0031622776601683794,
+  "best_tree_config": {
+    "max_depth": null,
+    "min_samples_leaf": 20
+  },
+  "best_rf_config": {
+    "n_estimators": 300,
+    "max_depth": 20,
+    "max_features": 0.75,
+    "min_samples_leaf": 2
+  },
+  "residual_summary": {
+    "residual_mean": -0.005155664625080959,
+    "residual_std": 0.49816499594741387,
+    "capped_price_count_test": 140,
+    "capped_price_rmse": 0.9973462554676099
+  }
+}
