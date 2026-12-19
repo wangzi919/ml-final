@@ -169,7 +169,7 @@ def predict_cifar_classical(
         .astype(np.float32) / 255.0
     )
 
-    # Predict using the saved pipeline
+    # Both the official and reproduced models are complete sklearn Pipelines.
     preds = model.predict(X_flat)
 
     # Save prediction CSV
@@ -345,17 +345,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run inference on hidden test sets.")
     parser.add_argument("--data-dir", type=Path, required=True, help="Folder containing *_hidden_X.npz")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output folder for prediction CSVs")
+    parser.add_argument(
+        "--models-dir", type=Path, default=Path(__file__).resolve().parent / "models",
+        help="Folder containing model artifacts",
+    )
+    parser.add_argument("--part-a-only", action="store_true", help="Write only the two CIFAR prediction CSVs")
     args = parser.parse_args()
 
-    models_dir = Path(__file__).resolve().parent / "models"
+    models_dir = args.models_dir
     args.out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     predict_cifar_classical(models_dir, args.data_dir, args.out_dir)
     predict_cifar_cnn(models_dir, args.data_dir, args.out_dir, device)
-    predict_housing(models_dir, args.data_dir, args.out_dir)
-    predict_climate(models_dir, args.data_dir, args.out_dir, device)
-    print(f"[predict.py] 成功輸出 4 份預測 CSV 至: {args.out_dir}")
+    if not args.part_a_only:
+        predict_housing(models_dir, args.data_dir, args.out_dir)
+        predict_climate(models_dir, args.data_dir, args.out_dir, device)
+    count = 2 if args.part_a_only else 4
+    print(f"[predict.py] 成功輸出 {count} 份預測 CSV 至: {args.out_dir}")
 
 
 if __name__ == "__main__":

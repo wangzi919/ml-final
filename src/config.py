@@ -9,6 +9,7 @@ MODELS_DIR = ROOT_DIR / "models"
 OUTPUTS_DIR = ROOT_DIR / "outputs"
 
 PART_A_OUT_DIR = OUTPUTS_DIR / "part_a"
+PART_A_REPRODUCED_OUT_DIR = OUTPUTS_DIR / "part_a_reproduced"
 PART_B_OUT_DIR = OUTPUTS_DIR / "part_b"
 PART_C_OUT_DIR = OUTPUTS_DIR / "part_c"
 HIDDEN_CHECK_OUT_DIR = OUTPUTS_DIR / "hidden_check"

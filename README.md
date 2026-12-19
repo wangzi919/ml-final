@@ -21,6 +21,51 @@ pip install -r requirements.txt
 
 ---
 
+## Part A：在本機重現 CIFAR-10 實驗
+
+原始 [Notebook](src/part_a.ipynb) 保留 Colab 程式、輸出與歷史結果，供查閱；正式重現使用 [Part A 入口](src/part_a_run.py)，不需要 Colab、Google Drive、歷史 CSV 或 checkpoint。
+
+### 環境與資料
+
+建議使用 Python 3.10–3.13 的虛擬環境，並選用平台上有輪件的套件配對：
+
+```bash
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
+python -m pip install -r requirements.txt "scikit-learn==1.6.1"
+```
+
+scikit-learn 1.6.1 是原始 CIFAR joblib 的匯出版本；載入既有模型時優先使用同一版本，新模型也應在相同版本下匯出與載入。CPU 可執行；偵測到 CUDA 時 CNN 自動使用 GPU。請從 [PyTorch 官方安裝頁](https://pytorch.org/get-started/locally/) 選擇同一來源的 torch／torchvision 相容組合，例如 torch 2.9.1 搭配 torchvision 0.24.1（官方有 CPU 與 CUDA 輪件）。DataLoader 使用單處理程序，以支援 Windows、macOS 與 Linux。
+
+請將助教提供的 `cifar_train.npz` 放在 [data/](data/) 下。程式以 seed 42 分層切成 70% 訓練、15% 驗證、15% 保留測試；隱藏資料只用於推論。
+
+### 執行與輸出
+
+在專案根目錄執行：
+
+```bash
+python -m src.part_a_run --help
+python -m src.part_a_run --smoke-test
+python -m src.part_a_run
+python -m src.part_a_run --output-dir outputs/part_a_reproduced
+```
+
+- 完整重現預設寫入 `outputs/part_a_reproduced/`，模型位於其 `models/` 子目錄。不改寫正式成果。
+- Smoke Test 預設寫入 `outputs/part_a_reproduced_smoke/`；自訂路徑也會加上 `_smoke`。目錄內有模式標記，數值不可用於正式報告。
+- 每次請使用新的或空的輸出目錄，避免把不同次實驗的 CSV、圖表或模型混在一起。預設重現目錄已排除於 Git；自訂目錄也請勿將大型產物加入版控。
+- 完整 Grid Search、SVM 校準、CNN 50 epochs 與 t-SNE 可能耗時很長，尤其是 CPU。歷史最佳參數和 epoch 只是參照；匯出模型使用當次 CV／驗證結果。
+- 評估比較以驗證集計算；`final/final_test_results.csv` 才是兩個匯出模型對保留測試集的最終評估。
+
+### 使用既有或重現模型推論
+
+```bash
+python predict.py --data-dir path/to/hidden-data --out-dir predictions
+python predict.py --part-a-only --models-dir outputs/part_a_reproduced/models --data-dir path/to/hidden-data --out-dir predictions_a
+```
+
+第一條使用正式模型並產生 A/B/C 四份 CSV；第二條只需要 `cifar_hidden_X.npz`，輸出兩份 CIFAR CSV。助教自檢腳本仍採正式繳交路徑。舊報告彙整腳本預期早期 Part A JSON 與模型字典格式，未連到目前的 Notebook 成果；整理 Part A 報告請使用本次輸出的 `evaluation/overall_model_comparison.csv` 及 `final/final_test_results.csv`。
+
 ## 2. 專案結構與 4 位組員分工（ABC 各一人 ＋ 最終整合與報告一人）
 
 ```text
@@ -32,7 +77,7 @@ ml_final/
 ├── data/                           # 放置助教提供的 *_train.npz（不進 Git）
 ├── models/                         # 存放 4 個最終模型與前處理器
 ├── outputs/                        # 存放各 Part 輸出的圖表 (.png)、表格 (.csv)、指標 (.json)
-│   ├── part_a/                     #   Part A 輸出
+│   ├── part_a/                     #   Part A 正式歷史輸出
 │   ├── part_b/                     #   Part B 輸出
 │   ├── part_c/                     #   Part C 輸出
 │   ├── hidden_check/               #   self_check.py 驗證輸出
@@ -44,6 +89,7 @@ ml_final/
     ├── config.py                   # 全域 SEED=42、路徑與切分比例常數
     ├── utils.py                    # 固定隨機種子、計時器、指標、存圖/JSON 工具
     ├── data_loader.py              # 三份資料集的載入與無洩漏切分函式
+    ├── part_a.ipynb                # Part A 原始 Colab 實驗紀錄
     ├── part_a_classical.py         # [組員 1] Part A1
     ├── part_a_nn.py                # [組員 1] Part A2（內含 MLP / CNN 定義）
     ├── part_a_eval.py              # [組員 1] Part A3
@@ -61,9 +107,9 @@ ml_final/
 
 - **組員 1（Part A 負責人：影像分類 + 分群）**
   - 負責修改：`src/part_a_classical.py`、`src/part_a_nn.py`、`src/part_a_eval.py`、`src/part_a_clustering.py`
-  - 執行：`python -m src.part_a_run`（或依序跑 `part_a_classical` → `part_a_nn` → `part_a_eval` → `part_a_clustering`）
-  - 產出模型：`models/cifar_classical.joblib`、`models/cifar_cnn.pt`
-  - 產出結果：`outputs/part_a/`（所有 A1–A4 圖表、比較表與 JSON）
+  - 執行：`python -m src.part_a_run`（先用 `--smoke-test` 檢查環境）。
+  - 產出模型：`outputs/part_a_reproduced/models/` 下的 `cifar_classical.joblib` 與 `cifar_cnn.pth`。
+  - 產出結果：`outputs/part_a_reproduced/`，正式歷史結果保留在 `outputs/part_a/`。
   - 補充：負責撰寫或提供報告 **Section 2 (Part A)** 的圖表解讀；若改動 `CIFARCNN` 層數結構（非僅調參數），需通知組員 4 同步 `predict.py`。
 
 - **組員 2（Part B 負責人：房價迴歸）**

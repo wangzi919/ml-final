@@ -13,6 +13,8 @@ data/*.csv
 
 # Temporary check outputs
 outputs/hidden_check/
+outputs/part_a_reproduced/
+outputs/part_a_reproduced_smoke/
 
 # Jupyter / IDE / OS
 .ipynb_checkpoints/
