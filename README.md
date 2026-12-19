@@ -11,7 +11,7 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-## 2. 使用最終Models
+## 2. 使用Models
 
 ### 2.1 Models存放位置
 
