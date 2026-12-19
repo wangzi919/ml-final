@@ -11,6 +11,11 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
+import warnings
+from sklearn.exceptions import InconsistentVersionWarning
+
+warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
+
 class CIFARCNN(nn.Module):
 
     def __init__(self):
