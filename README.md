@@ -7,7 +7,7 @@
 安裝套件：
 
 ```bash
-python -m pip install -r requirements.txt "scikit-learn==1.6.1"
+python -m pip install -r requirements.txt
 python -m pip check
 ```
 
