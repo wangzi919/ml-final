@@ -27,9 +27,10 @@ OUT_CHECK_DIR = ROOT_DIR / "outputs" / "hidden_check"
 
 REQUIRED_MODELS = [
     "cifar_classical.joblib",
-    "cifar_cnn.pt",
+    "cifar_cnn.pth",
     "housing_model.joblib",
     "climate_bundle.joblib",
+    "climate_rnn.pt",
 ]
 
 EXPECTED_OUTPUTS = {
