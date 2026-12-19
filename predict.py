@@ -1,7 +1,5 @@
-"""TA 批改用統一推論腳本（完全獨立，不依賴 src/，僅需 predict.py + models/ + requirements.txt）。
-
-使用方式：
-    python predict.py --data-dir <folder> --out-dir <output folder>
+"""
+使用方式：python predict.py --data-dir <folder> --out-dir <output folder>
 """
 
 import argparse
@@ -13,10 +11,6 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
-
-# ---------------------------------------------------------------------------
-# 自包含的模型架構定義（與 src/nn_architectures.py 保持完全一致，確保獨立資料夾可執行）
-# ---------------------------------------------------------------------------
 class CIFARCNN(nn.Module):
 
     def __init__(self):
